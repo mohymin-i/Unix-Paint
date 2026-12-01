@@ -13,26 +13,41 @@ bitmaps are not used.
 
 | Area | What's there |
 |---|---|
-| **Selection** | Rectangle and free-form, select all, invert selection, delete, transparent selection (colour 2 becomes see-through), move, resize with 8 handles (Shift keeps the aspect ratio), Ctrl+drag stamps copies, arrow-key nudging |
+| **Selection** | Rectangle and free-form, select all, invert selection, delete, transparent selection (colour 2 becomes see-through), move, resize with 8 handles (Shift keeps the aspect ratio), Ctrl+drag stamps copies, Shift+drag leaves a trail of copies, arrow-key nudging |
 | **Image** | Crop to selection, resize & skew (percent or pixels, keep aspect ratio), rotate 90°/180°/custom angle, flip horizontally/vertically, invert colours. All of these act on the selection when there is one |
-| **Tools** | Pencil (hard-edged), fill bucket, text, eraser, colour picker (switches back to the previous tool, like Paint), magnifier (left click zooms in, right click zooms out) |
+| **Tools** | Pencil (hard-edged), fill bucket with adjustable tolerance, text, eraser (paints colour 2 on the picture like classic Paint; right-click replaces colour 1 with colour 2; erases to transparency on upper layers), colour picker (switches back to the previous tool, like Paint), magnifier (left click zooms in, right click zooms out) |
 | **Brushes** | Brush, calligraphy brush (45°), calligraphy pen (135°), airbrush (keeps spraying while held), oil, crayon, marker, natural pencil, watercolour. Each has its own size and opacity |
 | **Shapes** | All 23 Paint shapes: line, curve (drag, then two bends), oval, rectangle, rounded rectangle, polygon, triangle, right triangle, diamond, pentagon, hexagon, four arrows, 4/5/6-point stars, three callouts, heart, lightning. Shapes stay editable (move, resize, change colours/size/outline/fill) until you click elsewhere. Outline and fill can be none, solid, crayon, marker, oil, natural pencil or watercolour. Shift draws squares/circles and 45° lines |
 | **Colours** | Colour 1 / colour 2 with an active slot, the 20-colour Paint palette, 10 custom colours, an Edit colours dialog (HSV square, hue bar, RGB, hex). The right mouse button draws with colour 2 |
-| **Text** | Any installed font family, point size, bold/italic/underline/strikethrough, left/centre/right alignment, optional filled background. The text box wraps, grows to fit, and can be moved and resized. Dead keys, compose and CJK input methods work through the system input method |
+| **Text** | Any installed font family, point size, bold/italic/underline/strikethrough, left/centre/right alignment, optional filled background. The text box wraps, grows to fit, and can be moved and resized. Undo inside the box takes back a word at a time; undoing "Draw text" after clicking away brings the text back for editing. Double-click selects a word; Ctrl+arrows (⌥ on macOS) move by word. Dead keys, compose and CJK input methods work through the system input method |
 | **Layers** | Add, duplicate, delete, merge down, reorder, rename, show/hide, background colour and visibility, flatten |
 | **View** | Zoom 1–3200% (Ctrl+wheel zooms at the pointer), fit to window, rulers, gridlines (pixel grid at ≥400%), status bar, thumbnail window, full screen, light/dark/system theme |
 | **Canvas** | Drag the canvas edges to resize. Pan with Space+drag or the middle mouse button |
-| **Files** | Open PNG, JPEG, BMP, GIF, TIFF, WEBP, ICO, TGA, PNM and QOI. Save as PNG, JPEG, BMP, GIF, TIFF, WEBP, ICO or a layered `.paint` project. Import a picture onto the canvas, recent files, drag and drop (Ctrl+drop pastes), unsaved-changes prompt. Saving edits to a picture you opened writes a copy next to it (“photo (edited).jpg”) and leaves the original alone; a dialog before the first save lets you replace the original instead or stop asking, and both choices live in **File → Settings** |
+| **Files** | Open PNG, JPEG, BMP, GIF, TIFF, WEBP, ICO, TGA, PNM, QOI and SVG; HEIC and AVIF through the system (macOS ImageIO; on Linux `heif-convert`, `avifdec` or ImageMagick). Save as PNG, JPEG (quality asked in Save as), BMP, GIF, TIFF, WEBP, ICO or a layered `.paint` project. Resolution (DPI) is read from and written to PNG, JPEG and BMP. Before saving in a format that loses something (layers, transparency, colours, size) a dialog says what and offers a Paint project instead. Import a picture onto the canvas, recent files, drag and drop (Ctrl+drop pastes), unsaved-changes prompt. Several files open in a window each; File → New window. Saving edits to a picture you opened writes a copy next to it (“photo (edited).jpg”) and leaves the original alone; a dialog before the first save lets you replace the original instead or stop asking, and both choices live in **File → Settings** |
 | **Edit** | Undo/redo (50 levels, like Paint), cut/copy/paste through the system clipboard, clear image. Paste accepts PNG, JPEG, GIF, BMP, WebP and TIFF data, anything else macOS can display, and picture files copied in Finder or a file manager; on Linux, formats other than PNG need `wl-paste` (Wayland) or `xclip` (X11). Copy offers PNG (plus TIFF on macOS). A pasted picture can be resized with its handles (Shift keeps proportions) and is resampled smoothly when you let go; pasting a picture larger than the canvas grows the canvas |
-| **System** | Print through CUPS (`lp`): printer, copies, orientation, fit-to-page or scale, margins, centring, live preview. Set as desktop background (fill/tile/centre) on GNOME, KDE Plasma, XFCE, feh and macOS (no permission prompt). Image properties: size in px/in/cm, DPI, black-and-white mode, transparency |
+| **System** | Print through CUPS (`lp`): printer, copies, paper size, orientation, fit-to-page or scale, margins, centring, live preview, and a Page setup dialog that is remembered; `unix-paint /p FILE` and `/pt FILE PRINTER` print without opening a window. Set as desktop background (fill/tile/centre) on GNOME, KDE Plasma, Cinnamon, MATE, XFCE, feh and macOS (no permission prompt). Image properties: size in px/in/cm, DPI, black-and-white mode, transparency |
+| **Safety** | Unsaved work is copied aside every minute (and when the app crashes); after a crash Paint offers to restore it. Saves are atomic |
+| **Accessibility** | Every control is named for screen readers, and commands are announced (Copied, Pasted, Undo …). Customisable quick-access toolbar |
 
-Keyboard shortcuts match Paint (Ctrl+N/O/S/P/E/W/Z/Y/A, Ctrl+Shift+X crop, Ctrl+Shift+I invert,
-Ctrl+R rulers, Ctrl+G grid, F11 full screen, F12 save as, and so on). Press **F1** in the app for
-the full list.
+### Classic by default
+
+Windows 11 Paint is often criticised for anti-aliasing everything, blurring pixel art when it
+resizes or re-pastes, and leaving halos when you fill. Here drawing is crisp like classic Paint:
+hard edges, nearest-neighbour resizing, exact fills. **File → Settings → Drawing** turns on smooth
+edges and smooth resizing if you prefer them; the Resize dialog also has its own "Smooth" box.
+
+### Keyboard shortcuts
+
+There are none until you choose them. **File → Settings → Keyboard shortcuts…** lists every
+command: click *Set* and press the keys, untick a shortcut to switch it off, or click *Use Paint's
+usual keys* to fill in classic Paint's set and adjust from there. A few keys always work and aren't
+shortcuts: typing and caret keys in a text box, Esc (cancel, deselect, leave full screen), the arrow
+keys to nudge a selection, and copy/paste inside text fields.
 
 ### Not included
 
+- **Wayland drag and drop**: winit 0.30 doesn't deliver dropped files on native Wayland (X11,
+  XWayland and macOS work). Use File → Open or Import.
 - **AI features** (Cocreator, Image Creator, generative fill/erase, background removal, stickers,
   coloring book). These depend on Microsoft cloud services and NPU models.
 - **Windows-only integration**: OLE embedding, scanner/camera import, the Store codec installer.
@@ -55,10 +70,11 @@ cargo build --release
 - **macOS** (11 or later, Apple silicon or Intel): install the Xcode command line tools
   (`xcode-select --install`) and Rust, then run `packaging/macos-bundle.sh` to build an ad-hoc
   signed `target/Paint.app`, and copy it to `/Applications`. The app opens pictures from Finder
-  (Open With, double-click, dropping on the Dock icon) and owns `.paint` projects. Shortcuts use
-  ⌘ in place of Ctrl, ⌫ deletes a selection, ⌃⌘F toggles full screen (F11 is taken by macOS),
-  and ⌘Q asks to save unsaved changes first. Pinch on a trackpad to zoom. Printing goes
-  through the CUPS `lp` that macOS includes.
+  (Open With, double-click, dropping on the Dock icon) and owns `.paint` projects. Keyboard
+  shortcuts you set up use ⌘ where Linux uses Ctrl (F11 is taken by macOS, so pick another key
+  for full screen). ⌘Q in the app menu asks to save unsaved changes first. Pinch on a trackpad to
+  zoom. HEIC and AVIF open through ImageIO. Printing goes through the CUPS `lp` that macOS
+  includes.
 
 If there's no system C compiler (as on the machine this was developed on), you can use
 [Zig](https://ziglang.org) as the linker: point `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` at a
@@ -67,13 +83,15 @@ small wrapper that runs `zig cc -target x86_64-linux-gnu.2.35 "$@"`.
 ## Testing
 
 ```sh
-cargo test                                   # unit tests: raster ops, brushes, shapes, history, I/O, text
+cargo test                                   # unit tests: raster ops, brushes, shapes, history, I/O, text, keymap, recovery
+cargo test --release bench_ -- --ignored --nocapture          # timing of an edit on an 8000x8000 picture
 ./target/release/unix-paint --script tests/scripts/tour.txt   # drive the real UI
 ```
 
 `--script` replays pointer, keyboard and command input through the real UI and can take
 screenshots and save files along the way. The command language is documented in
-`src/script.rs`. Scripted runs never read or write your settings.
+`src/script.rs`. Scripted runs never read or write your settings; set `UNIX_PAINT_RECOVERY_DIR`
+to test crash recovery (`cmd panic`, then `cmd restore` in the next run).
 
 ## Project layout
 
@@ -81,7 +99,7 @@ screenshots and save files along the way. The command language is documented in
 src/
   app.rs          application state, commands, texture compositing
   doc.rs          document: layers over a background, compositing
-  history.rs      undo/redo (rect patches + whole-document snapshots)
+  history.rs      undo/redo (changed-rectangle patches + whole-document snapshots)
   brush.rs        stroke engine: pencil, 9 brushes, eraser, textured shape media
   shapes.rs       the 23 auto-shapes
   shape_edit.rs   editable pending shapes
@@ -89,8 +107,12 @@ src/
   text.rs         text box editing and rendering
   raster.rs       flood fill, flip/rotate/resize/skew, invert, conversions
   io.rs           image formats, .paint projects, clipboard
-  platform.rs     printing (CUPS), desktop wallpaper
-  settings.rs     persisted preferences (~/.config/unix-paint/settings.json)
+  keymap.rs       user-defined keyboard shortcuts
+  recovery.rs     autosave and crash recovery
+  platform.rs     printing (CUPS), desktop wallpaper, system image decoders, new windows
+  macos.rs        Finder open, Quit, desktop picture, pasteboard, ImageIO (macOS only)
+  settings.rs     persisted preferences (~/.config/unix-paint/ on Linux,
+                  ~/Library/Application Support/unix-paint/ on macOS)
   script.rs       scripted UI driver for tests
   ui/             toolbar, canvas, menus/status bar/layers panel, dialogs, theme, shortcuts
 re/               reverse-engineering notes and scripts (Ghidra, PE resources)
