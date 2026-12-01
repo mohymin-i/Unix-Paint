@@ -131,6 +131,8 @@ pub struct PaintApp {
     ephemeral: bool,
     /// Work running on other threads (printing): its result, and the message on success.
     background: Vec<(std::sync::mpsc::Receiver<Result<(), String>>, String)>,
+    /// Copies unsaved work aside for crash recovery (not in scripted runs).
+    recovery: Option<crate::recovery::Recovery>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +152,7 @@ impl PaintApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         file: Option<PathBuf>,
+        recover: Option<PathBuf>,
         screenshot: Option<(PathBuf, u32)>,
         script: Option<crate::script::Script>,
     ) -> Self {
@@ -217,9 +220,21 @@ impl PaintApp {
             pending_theme: None,
             ephemeral,
             background: Vec::new(),
+            recovery: None,
         };
+        if !ephemeral || std::env::var_os("UNIX_PAINT_RECOVERY_DIR").is_some() {
+            // Look for work left by windows that crashed before claiming a slot of our own.
+            let orphans = if recover.is_some() { Vec::new() } else { crate::recovery::orphans() };
+            app.recovery = crate::recovery::Recovery::start();
+            if !orphans.is_empty() {
+                app.dialog = Some(Dialog::Recover(orphans));
+            }
+        }
         if let Some(f) = file {
             app.open_path(&f);
+        }
+        if let Some(entry) = recover.as_deref().and_then(crate::recovery::Entry::at) {
+            app.restore_recovered(&entry);
         }
         #[cfg(target_os = "macos")]
         if !ephemeral {
@@ -1346,6 +1361,58 @@ impl PaintApp {
         }
     }
 
+    /// Bring back a picture left unsaved by a window that crashed. It comes back unsaved, with its
+    /// original file name (if it had one), and is secured in this window's recovery slot at once.
+    pub fn restore_recovered(&mut self, entry: &crate::recovery::Entry) {
+        match io::load_project(&entry.project) {
+            Ok(mut doc) => {
+                self.reset_interaction();
+                doc.path = entry.meta.original.clone();
+                doc.saved_here = false;
+                doc.file_size = None;
+                self.doc = doc;
+                self.history.clear();
+                self.history.mark_unsaved();
+                self.invalidate_all();
+                self.zoom_request = Some(ZoomRequest::Fit);
+                if let Some(r) = self.recovery.as_mut() {
+                    r.write_now(&self.doc, self.history.generation);
+                }
+                entry.discard();
+                self.notify(format!("Recovered “{}”. Save it to keep it.", entry.meta.title));
+            }
+            Err(e) => self.error(format!("Couldn't recover “{}”.\n{e:#}", entry.meta.title)),
+        }
+    }
+
+    /// Restore a recovered picture in a window of its own.
+    pub fn restore_in_new_window(&mut self, entry: &crate::recovery::Entry) {
+        let r = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--recover").arg(&entry.project).spawn());
+        match r {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => self.error(format!("Couldn't open a new window.\n{e}")),
+        }
+    }
+
+    /// Whether this window holds nothing worth keeping (a fresh, untouched picture).
+    pub fn is_pristine(&self) -> bool {
+        self.doc.path.is_none() && !self.history.is_dirty() && !self.history.can_undo()
+    }
+
+    fn tick_recovery(&mut self) {
+        // A lifted selection has left a hole in its layer; wait until it lands.
+        let lifted = self.selection.as_ref().is_some_and(|s| s.is_lifted());
+        if let Some(r) = self.recovery.as_mut() {
+            if !lifted {
+                r.tick(&self.doc, self.history.generation, self.history.is_dirty());
+            }
+        }
+    }
+
     pub fn new_window(&mut self) {
         if let Err(e) = crate::platform::open_new_window(None) {
             self.error(format!("Couldn't open a new window.\n{e:#}"));
@@ -1413,8 +1480,8 @@ fn clipboard_keys_to_events(raw: &mut egui::RawInput) {
     }
 }
 
-impl eframe::App for PaintApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl PaintApp {
+    fn logic_frame(&mut self, ctx: &egui::Context) {
         // Window close: ask to save first.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1464,8 +1531,12 @@ impl eframe::App for PaintApp {
             self.remember_window(ctx);
         }
         self.poll_background(ctx);
+        self.tick_recovery();
         if self.allow_close {
             self.persist_settings();
+            if let Some(r) = self.recovery.take() {
+                r.finish();
+            }
             io::clipboard_shutdown();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1506,7 +1577,7 @@ impl eframe::App for PaintApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         crate::ui::shortcuts::handle(self, &ctx);
         if !self.fullscreen {
@@ -1547,6 +1618,30 @@ impl eframe::App for PaintApp {
         }
     }
 
+    /// Run one part of a frame; if it panics, copy the picture to the recovery slot before the
+    /// crash carries on, so the work can be restored at the next start.
+    fn guarded(&mut self, f: impl FnOnce(&mut PaintApp)) {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        if let Err(panic) = r {
+            if let Some(rec) = self.recovery.as_mut() {
+                if self.history.is_dirty() {
+                    rec.write_now(&self.doc, self.history.generation);
+                }
+            }
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+impl eframe::App for PaintApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.guarded(|app| app.logic_frame(ctx));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.guarded(|app| app.ui_frame(ui));
+    }
+
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
         self.persist_settings();
     }
@@ -1554,12 +1649,18 @@ impl eframe::App for PaintApp {
     /// Runs on every way out, including ones that bypass `logic` (⌘Q with nothing unsaved).
     fn on_exit(&mut self) {
         self.persist_settings();
+        // Every normal way out gets here; a crash doesn't, and leaves the copy to be recovered.
+        if let Some(r) = self.recovery.take() {
+            r.finish();
+        }
         io::clipboard_shutdown();
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.drive_script(ctx, raw);
-        clipboard_keys_to_events(raw);
+        self.guarded(|app| {
+            app.drive_script(ctx, raw);
+            clipboard_keys_to_events(raw);
+        });
     }
 }
 

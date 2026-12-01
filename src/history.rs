@@ -84,6 +84,11 @@ impl History {
         self.saved != Some(self.top())
     }
 
+    /// The document holds changes no file has (it was recovered after a crash).
+    pub fn mark_unsaved(&mut self) {
+        self.saved = None;
+    }
+
     pub fn mark_saved(&mut self) {
         self.saved = Some(self.top());
         self.merge_label = None;

@@ -52,6 +52,8 @@ impl DocState {
     }
 }
 
+/// Cloning is cheap: layers are shared until one of the copies changes.
+#[derive(Clone)]
 pub struct Document {
     pub width: u32,
     pub height: u32,

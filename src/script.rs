@@ -269,6 +269,16 @@ impl PaintApp {
             "redo" => self.redo(),
             "resize" => self.resize_image(n(0) as u32, n(1) as u32, n(2), n(3), self.settings.smooth_resize),
             "smoothedges" => self.settings.smooth_edges = !self.settings.smooth_edges,
+            // Crash on purpose, to test crash recovery.
+            "panic" => panic!("scripted panic"),
+            // Restore the first picture offered by the recovery dialog.
+            "restore" => {
+                if let Some(crate::ui::dialogs::Dialog::Recover(entries)) = self.dialog.take() {
+                    if let Some(e) = entries.first() {
+                        self.restore_recovered(e);
+                    }
+                }
+            }
             "classiceraser" => self.settings.classic_eraser = !self.settings.classic_eraser,
             "smoothresize" => self.settings.smooth_resize = !self.settings.smooth_resize,
             "tolerance" => self.settings.fill_tolerance = n(0).clamp(0.0, 100.0) as u8,

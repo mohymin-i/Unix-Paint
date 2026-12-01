@@ -11,6 +11,7 @@ mod io;
 mod macos;
 mod platform;
 mod raster;
+mod recovery;
 mod script;
 mod selection;
 mod settings;
@@ -24,6 +25,7 @@ use std::path::PathBuf;
 fn main() -> eframe::Result {
     env_logger::init();
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut recover: Option<PathBuf> = None;
     // `/p FILE` and `/pt FILE PRINTER`: print without opening a window, as Paint does.
     let mut print_job: Option<(PathBuf, Option<String>)> = None;
     let mut screenshot: Option<(PathBuf, u32)> = None;
@@ -55,6 +57,8 @@ fn main() -> eframe::Result {
                 }
                 return Ok(());
             }
+            // Hidden: restore a crash-recovery copy in this window (see src/recovery.rs).
+            "--recover" => recover = args.next().map(PathBuf::from),
             "/p" | "--print" => print_job = args.next().map(|f| (PathBuf::from(f), None)),
             "/pt" | "--print-to" => {
                 let f = args.next();
@@ -116,7 +120,7 @@ fn main() -> eframe::Result {
         clipboard_shortcuts: false,
         ..Default::default()
     };
-    eframe::run_native("Paint", options, Box::new(move |cc| Ok(Box::new(app::PaintApp::new(cc, file, screenshot, script)))))
+    eframe::run_native("Paint", options, Box::new(move |cc| Ok(Box::new(app::PaintApp::new(cc, file, recover, screenshot, script)))))
 }
 
 /// Print a picture with the saved page setup and exit status 0, or report why not (status 1).

@@ -22,6 +22,8 @@ pub enum Dialog {
     SaveChoice(SaveChoice),
     /// Before writing: JPEG quality, and what the chosen format will lose.
     SaveOptions(SaveOptionsState),
+    /// Unsaved pictures left by windows that crashed.
+    Recover(Vec<crate::recovery::Entry>),
     Settings,
 }
 
@@ -685,6 +687,59 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                     if let (true, Some(a)) = (saved, after) {
                         app.proceed(a);
                     }
+                }
+            }
+            Dialog::Recover(entries) => {
+                title(ui, "Recover unsaved pictures");
+                ui.label("Paint closed unexpectedly. These pictures had changes that weren't saved:");
+                ui.add_space(8.0);
+                let mut restore = None;
+                let mut delete = None;
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (i, e) in entries.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&e.meta.title).strong());
+                                let from = e.meta.original.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "never saved".into());
+                                ui.label(egui::RichText::new(format!("{} · {from}", e.age())).small().color(pal.text_dim));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Delete").clicked() {
+                                    delete = Some(i);
+                                }
+                                if ui.button("Restore").clicked() {
+                                    restore = Some(i);
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+                if let Some(i) = restore {
+                    let e = entries.remove(i);
+                    // The first goes into this window while it's still empty; others get their own.
+                    if app.is_pristine() {
+                        app.restore_recovered(&e);
+                    } else {
+                        app.restore_in_new_window(&e);
+                    }
+                }
+                if let Some(i) = delete {
+                    entries.remove(i).discard();
+                }
+                ui.add_space(8.0);
+                button_row(ui, |ui| {
+                    if ui.add(egui::Button::new("Later").min_size(vec2(90.0, 30.0))).on_hover_text("Ask again next time Paint starts").clicked() {
+                        keep = false;
+                    }
+                    if ui.add(egui::Button::new("Delete all").min_size(vec2(90.0, 30.0))).clicked() {
+                        for e in entries.drain(..) {
+                            e.discard();
+                        }
+                    }
+                });
+                if entries.is_empty() {
+                    keep = false;
                 }
             }
             Dialog::SaveOptions(o) => {
