@@ -102,6 +102,8 @@ pub struct PaintApp {
     pub text_engine: TextEngine,
     pub dialog: Option<Dialog>,
     pub toast: Option<(String, Instant)>,
+    /// Spoken to screen readers (not shown): what the last command did, as Paint announces.
+    pub announcement: Option<(String, Instant)>,
     pub cursor_doc: Option<(i32, i32)>,
     pub fullscreen: bool,
     pub show_thumbnail: bool,
@@ -203,6 +205,7 @@ impl PaintApp {
             text_engine,
             dialog: None,
             toast: None,
+            announcement: None,
             cursor_doc: None,
             fullscreen: false,
             show_thumbnail: false,
@@ -262,7 +265,14 @@ impl PaintApp {
     // ------------------------------------------------------------------ helpers
 
     pub fn notify(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        let msg = msg.into();
+        self.announcement = Some((msg.clone(), Instant::now()));
+        self.toast = Some((msg, Instant::now()));
+    }
+
+    /// Tell screen-reader users what just happened ("Copied", "Undo Pencil", ...).
+    pub fn announce(&mut self, msg: impl Into<String>) {
+        self.announcement = Some((msg.into(), Instant::now()));
     }
 
     pub fn error(&mut self, msg: impl Into<String>) {
@@ -690,7 +700,8 @@ impl PaintApp {
             }
         }
         let before = (self.doc.width, self.doc.height);
-        if self.history.undo(&mut self.doc).is_some() {
+        if let Some(label) = self.history.undo(&mut self.doc) {
+            self.announce(format!("Undo {label}"));
             self.after_history(before);
             // Undoing "Draw text" makes the text editable again instead of losing it.
             if let Some(r) = self.history.redo_tag::<TextRecord>().cloned() {
@@ -715,7 +726,8 @@ impl PaintApp {
         }
         self.commit_pending();
         let before = (self.doc.width, self.doc.height);
-        if self.history.redo(&mut self.doc).is_some() {
+        if let Some(label) = self.history.redo(&mut self.doc) {
+            self.announce(format!("Redo {label}"));
             self.after_history(before);
         }
     }
@@ -751,8 +763,9 @@ impl PaintApp {
         } else {
             return;
         };
-        if let Err(e) = io::clipboard_set_image(&img) {
-            self.error(format!("Couldn't copy to the clipboard.\n{e}"));
+        match io::clipboard_set_image(&img) {
+            Ok(()) => self.announce("Copied"),
+            Err(e) => self.error(format!("Couldn't copy to the clipboard.\n{e}")),
         }
     }
 
@@ -770,6 +783,7 @@ impl PaintApp {
         }
         self.copy();
         self.delete_selection();
+        self.announce("Cut");
     }
 
     pub fn delete_selection(&mut self) {
@@ -781,6 +795,7 @@ impl PaintApp {
                 self.history.edit_rect(&mut self.doc, "Delete", s.src, |layer| crate::selection::clear_region(layer, s.src, s.mask.as_ref()));
             }
             self.invalidate(s.dest.union(&s.src).inflate(2));
+            self.announce("Deleted");
         }
     }
 
@@ -821,6 +836,7 @@ impl PaintApp {
         s.action = "Paste";
         self.invalidate(s.dest);
         self.selection = Some(s);
+        self.announce("Pasted");
         let shift = if cfg!(target_os = "macos") { "⇧" } else { "Shift" };
         self.notify(format!("Drag the handles to resize (hold {shift} to keep proportions), or use Resize and skew to resize by numbers."));
     }
@@ -834,6 +850,7 @@ impl PaintApp {
         self.set_tool(Tool::Select);
         // A marquee is drawn over the canvas; the picture itself doesn't change.
         self.selection = Some(Selection::rect(self.doc.bounds()));
+        self.announce("Selected all");
     }
 
     pub fn invert_selection(&mut self) {
@@ -852,6 +869,7 @@ impl PaintApp {
             self.history.end_selection(&self.doc, s.action);
         }
         self.selection = s.inverted(self.doc.width, self.doc.height);
+        self.announce("Selection inverted");
     }
 
     pub fn crop(&mut self) {
@@ -882,12 +900,14 @@ impl PaintApp {
             });
         });
         self.invalidate_all();
+        self.announce(format!("Cropped to {} × {} pixels", r.w, r.h));
     }
 
     /// Apply a pixel transform to the selection if there is one, otherwise the whole image.
     fn image_op(&mut self, label: &'static str, f: impl Fn(&tiny_skia::Pixmap) -> tiny_skia::Pixmap) {
         self.commit_shape();
         self.commit_text();
+        self.announce(label);
         if self.selection.is_some() {
             self.lift_selection();
             if let Some(s) = self.selection.as_mut() {
@@ -1106,6 +1126,7 @@ impl PaintApp {
             self.settings.set_size(k, s + delta * step);
             let v = self.settings.size(k);
             self.notify(format!("Size {v:.0} px"));
+            self.announce(format!("Size {} to {v:.0} pixels", if delta > 0.0 { "increased" } else { "decreased" }));
         } else if self.tool == Tool::Shape {
             self.settings.shape_size = (self.settings.shape_size + delta).clamp(1.0, 50.0);
             if let Some(s) = self.shape.as_mut() {
@@ -1610,6 +1631,7 @@ impl PaintApp {
         crate::ui::canvas::canvas(self, ui);
         crate::ui::dialogs::show(self, &ctx);
         crate::ui::chrome::toast(self, &ctx);
+        crate::ui::chrome::announcer(self, &ctx);
         if self.show_thumbnail {
             crate::ui::chrome::thumbnail_window(self, &ctx);
         }

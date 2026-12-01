@@ -11,7 +11,10 @@ use egui::{Color32, FontId, Sense, Stroke as EStroke, Ui, pos2, vec2};
 
 fn item(ui: &mut Ui, icon: &str, label: &str, shortcut: &str) -> bool {
     let b = egui::Button::new(format!("{icon}  {label}")).shortcut_text(shortcut).min_size(vec2(230.0, 26.0));
-    ui.add(b).clicked()
+    let r = ui.add(b);
+    // The icon is a symbol-font glyph: name the item by its words alone.
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    r.clicked()
 }
 
 /// The user's keys for `a`, for a menu ("" when none are set or the shortcut is off).
@@ -57,26 +60,56 @@ pub fn menu_bar(app: &mut PaintApp, ui: &mut Ui) {
         });
 }
 
+/// Commands that can sit in the quick-access toolbar, in the order they appear there.
+const QUICK_CHOICES: [(Action, &str); 9] = [
+    (Action::New, ic::FILE_PLUS),
+    (Action::Open, ic::FOLDER_OPEN),
+    (Action::Save, ic::FLOPPY_DISK),
+    (Action::Print, ic::PRINTER),
+    (Action::Undo, ic::ARROW_U_UP_LEFT),
+    (Action::Redo, ic::ARROW_U_UP_RIGHT),
+    (Action::Cut, ic::SCISSORS),
+    (Action::Copy, ic::COPY),
+    (Action::Paste, ic::CLIPBOARD_TEXT),
+];
+
 fn quick_buttons(app: &mut PaintApp, ui: &mut Ui) {
     let pal = app.palette;
     {
         {
-                if icon_button(ui, ic::FLOPPY_DISK, false, 28.0, &tip(app, "Save", Action::Save)).clicked() {
-                    app.save();
-                }
-                let can_undo = app.history.can_undo() || app.shape.is_some() || app.text.is_some();
-                ui.add_enabled_ui(can_undo, |ui| {
-                    let label = app.history.undo_label().map(|l| format!("Undo {l}")).unwrap_or_else(|| "Undo".into());
-                    let tip = tip(app, &label, Action::Undo);
-                    if icon_button(ui, ic::ARROW_U_UP_LEFT, false, 28.0, &tip).clicked() {
-                        app.undo();
+                for (a, icon) in QUICK_CHOICES {
+                    if !app.settings.quick_access.iter().any(|id| id == a.id()) {
+                        continue;
                     }
-                });
-                ui.add_enabled_ui(app.history.can_redo(), |ui| {
-                    let label = app.history.redo_label().map(|l| format!("Redo {l}")).unwrap_or_else(|| "Redo".into());
-                    let tip = tip(app, &label, Action::Redo);
-                    if icon_button(ui, ic::ARROW_U_UP_RIGHT, false, 28.0, &tip).clicked() {
-                        app.redo();
+                    let (enabled, label) = match a {
+                        Action::Undo => (
+                            app.history.can_undo() || app.shape.is_some() || app.text.is_some(),
+                            app.history.undo_label().map(|l| format!("Undo {l}")).unwrap_or_else(|| "Undo".into()),
+                        ),
+                        Action::Redo => (app.history.can_redo(), app.history.redo_label().map(|l| format!("Redo {l}")).unwrap_or_else(|| "Redo".into())),
+                        Action::Cut | Action::Copy => (app.selection.is_some() || app.text.as_ref().is_some_and(|t| t.selected_text().is_some()), a.label().to_string()),
+                        _ => (true, a.label().to_string()),
+                    };
+                    let tip = tip(app, &label, a);
+                    let clicked = ui.add_enabled_ui(enabled, |ui| icon_button(ui, icon, false, 28.0, &tip).clicked()).inner;
+                    if clicked {
+                        let ctx = ui.ctx().clone();
+                        crate::ui::shortcuts::run(app, &ctx, a);
+                    }
+                }
+                // Choose what the quick-access toolbar holds, as in classic Paint.
+                let resp = icon_button(ui, ic::CARET_DOWN, false, 20.0, "Customize quick access toolbar");
+                egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    ui.label(egui::RichText::new("Show in quick access").small().color(pal.text_dim));
+                    for (a, icon) in QUICK_CHOICES {
+                        let mut on = app.settings.quick_access.iter().any(|id| id == a.id());
+                        if ui.checkbox(&mut on, format!("{icon}  {}", a.label())).changed() {
+                            app.settings.quick_access.retain(|id| id != a.id());
+                            if on {
+                                app.settings.quick_access.push(a.id().to_string());
+                            }
+                            app.persist_settings();
+                        }
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -376,6 +409,8 @@ pub fn layers_panel(app: &mut PaintApp, ui: &mut Ui) {
                 for i in (0..n).rev() {
                     let active = i == app.doc.active;
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
+                    let layer_name = format!("{}{}", app.doc.layers[i].name, if app.doc.layers[i].visible { "" } else { " (hidden)" });
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &layer_name));
                     let bg = if active { pal.accent_soft } else if resp.hovered() { pal.hover } else { Color32::TRANSPARENT };
                     ui.painter().rect_filled(r, 6.0, bg);
                     if active {
@@ -395,6 +430,8 @@ pub fn layers_panel(app: &mut PaintApp, ui: &mut Ui) {
                     let eye_r = egui::Rect::from_center_size(pos2(r.right() - 20.0, r.center().y), vec2(28.0, 28.0));
                     let eye = ui.interact(eye_r, ui.scope_id().with(("eye", i)), Sense::click());
                     let vis = app.doc.layers[i].visible;
+                    let eye_name = format!("{} {}", if vis { "Hide" } else { "Show" }, app.doc.layers[i].name);
+                    eye.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &eye_name));
                     ui.painter().text(eye_r.center(), egui::Align2::CENTER_CENTER, if vis { ic::EYE } else { ic::EYE_SLASH }, FontId::proportional(17.0), if eye.hovered() { pal.accent } else { pal.text_dim });
                     if eye.on_hover_text(if vis { "Hide layer" } else { "Show layer" }).clicked() {
                         app.toggle_layer_visibility(i);
@@ -445,6 +482,20 @@ pub fn layers_panel(app: &mut PaintApp, ui: &mut Ui) {
                 }
             });
         });
+}
+
+/// A hidden live region: screen readers read out what the last command did (Paint announces
+/// Copy, Paste, Undo, Rotate, brush size, ...). Nothing is drawn.
+pub fn announcer(app: &mut PaintApp, ctx: &egui::Context) {
+    let Some((msg, at)) = app.announcement.clone() else { return };
+    if at.elapsed().as_secs_f32() > 5.0 {
+        app.announcement = None;
+        return;
+    }
+    egui::Area::new(egui::Id::unique("announcer")).fixed_pos(pos2(0.0, 0.0)).order(egui::Order::Background).interactable(false).show(ctx, |ui| {
+        let r = ui.put(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1.0, 1.0)), egui::Label::new(egui::RichText::new(&msg).color(Color32::TRANSPARENT).size(1.0)));
+        ctx.accesskit_node_builder(r.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    });
 }
 
 pub fn toast(app: &mut PaintApp, ctx: &egui::Context) {

@@ -50,6 +50,8 @@ pub fn icon_button(ui: &mut Ui, icon: &str, selected: bool, size: f32, tip: &str
     }
     let fs = if size >= BIG { 22.0 } else { 17.0 };
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(fs), pal.text);
+    // Drawn by hand, so screen readers need to be told what it is.
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, tip));
     resp.on_hover_text(tip)
 }
 
@@ -75,6 +77,7 @@ fn drop_button(ui: &mut Ui, size: Vec2, selected: bool, tip: &str, content: impl
         FontId::proportional(10.0),
         pal.text_dim,
     );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, tip));
     resp.on_hover_text(tip)
 }
 
@@ -108,7 +111,10 @@ fn tip(app: &PaintApp, text: &str, a: Action) -> String {
 fn menu_item(ui: &mut Ui, icon: &str, label: &str, shortcut: &str) -> bool {
     let text = format!("{icon}  {label}");
     let b = egui::Button::new(text).shortcut_text(shortcut).min_size(vec2(200.0, 26.0));
-    ui.add(b).clicked()
+    let r = ui.add(b);
+    // The icon is a symbol-font glyph: name the item by its words alone.
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    r.clicked()
 }
 
 pub fn toolbar(app: &mut PaintApp, ui: &mut Ui) {
@@ -431,6 +437,7 @@ fn shapes_group(app: &mut PaintApp, ui: &mut Ui, compact: bool) {
                             ui.painter().rect_filled(r, 4.0, if sel { pal.accent_soft } else { pal.hover });
                         }
                         paint_shape_icon(ui.painter(), r.shrink(5.0), *k, if sel { pal.accent } else { pal.text });
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, k.name()));
                         if resp.on_hover_text(k.name()).clicked() {
                             app.settings.shape = *k;
                             app.set_tool(Tool::Shape);
@@ -454,6 +461,7 @@ fn shapes_group(app: &mut PaintApp, ui: &mut Ui, compact: bool) {
             let r = Rect::from_min_size(rect.min + vec2(2.0 + c as f32 * cell, 1.0 + row as f32 * cell), vec2(cell, cell));
             let resp = ui.interact(r, ui.scope_id().with(("shape", i)), Sense::click()).on_hover_text(k.name());
             let sel = app.tool == Tool::Shape && app.settings.shape == *k;
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, k.name()));
             if sel || resp.hovered() {
                 ui.painter().rect_filled(r.shrink(1.0), 3.0, if sel { pal.accent_soft } else { pal.hover });
             }
@@ -604,6 +612,8 @@ fn swatch(ui: &mut Ui, c: Rgba, size: f32, ring: bool, tip: &str) -> Response {
     } else if resp.hovered() {
         p.circle_stroke(r.center(), size / 2.0 + 1.0, EStroke::new(1.5, pal.text_dim));
     }
+    let name = if tip.is_empty() { format!("Color {}", c.hex()) } else { tip.to_string() };
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, ring, &name));
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 

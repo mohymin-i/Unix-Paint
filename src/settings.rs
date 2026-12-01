@@ -101,6 +101,8 @@ pub struct Settings {
     pub page: PageSetup,
     /// Keyboard shortcuts chosen by the user (none by default; see `keymap`).
     pub shortcuts: crate::keymap::Keymap,
+    /// Commands shown in the quick-access toolbar next to the menus (action ids).
+    pub quick_access: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -187,6 +189,7 @@ impl Default for Settings {
             last_tool: None,
             page: PageSetup::default(),
             shortcuts: crate::keymap::Keymap::new(),
+            quick_access: vec!["save".into(), "undo".into(), "redo".into()],
         }
     }
 }

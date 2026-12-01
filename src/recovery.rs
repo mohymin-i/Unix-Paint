@@ -195,7 +195,7 @@ fn orphans_in(dir: &Path) -> Vec<Entry> {
             }
         })
         .collect();
-    v.sort_by(|a, b| b.meta.saved_unix.cmp(&a.meta.saved_unix));
+    v.sort_by_key(|e| std::cmp::Reverse(e.meta.saved_unix));
     v
 }
 

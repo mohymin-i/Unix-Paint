@@ -70,8 +70,8 @@ pub struct TextBox {
     edits: Vec<(String, usize)>,
     /// The last edit was typing a character, so the next one joins its undo step.
     typing: bool,
-    /// Cache key for the rendered pixmap.
-    rendered: Option<(String, TextStyle, Rgba, Option<Rgba>, f32, bool, Pixmap)>,
+    /// The last rendering, with what it was made from.
+    rendered: Option<(RenderKey, Pixmap)>,
 }
 
 pub fn pt_to_px(pt: f32, dpi: f32) -> f32 {
@@ -396,9 +396,8 @@ impl TextBox {
         dpi: f32,
         smooth: bool,
     ) -> &Pixmap {
-        let key_ok = matches!(&self.rendered, Some((t, s, c, b, w, sm, p))
-            if *t == self.text && s == style && *c == color && *b == background && *w == self.w
-               && *sm == smooth && p.height() == self.h.ceil() as u32);
+        let key = RenderKey { text: self.text.clone(), style: style.clone(), color, background, width: self.w, smooth };
+        let key_ok = matches!(&self.rendered, Some((k, p)) if *k == key && p.height() == self.h.ceil() as u32);
         if !key_ok {
             self.layout(eng, style, dpi);
             let (w, h) = (self.w.ceil().max(1.0) as u32, self.h.ceil().max(1.0) as u32);
@@ -431,10 +430,21 @@ impl TextBox {
                     }
                 }
             });
-            self.rendered = Some((self.text.clone(), style.clone(), color, background, self.w, smooth, p));
+            self.rendered = Some((key, p));
         }
-        &self.rendered.as_ref().unwrap().6
+        &self.rendered.as_ref().unwrap().1
     }
+}
+
+/// What a text box rendering depends on.
+#[derive(Clone, PartialEq)]
+struct RenderKey {
+    text: String,
+    style: TextStyle,
+    color: Rgba,
+    background: Option<Rgba>,
+    width: f32,
+    smooth: bool,
 }
 
 /// A text box as it was when drawn onto the canvas, kept with the "Draw text" undo step.
