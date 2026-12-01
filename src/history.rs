@@ -47,6 +47,9 @@ pub struct History {
     next_id: u64,
     /// Label of the last `doc_edit_merging` step, while it may still absorb the next one.
     merge_label: Option<String>,
+    /// What the last undo or redo changed: a rectangle of pixels, or `None` for anything
+    /// structural (so the whole canvas needs redrawing).
+    pub last_rect: Option<Rect>,
     pending_doc: Option<Box<DocState>>,
     /// Separate slot for a lifted (floating) selection, which can outlive other edits.
     pending_sel: Option<(usize, Arc<Pixmap>)>,
@@ -61,6 +64,7 @@ impl Default for History {
             saved: Some(None),
             next_id: 1,
             merge_label: None,
+            last_rect: None,
             pending_doc: None,
             pending_sel: None,
         }
@@ -257,7 +261,7 @@ impl History {
 
     pub fn undo(&mut self, doc: &mut Document) -> Option<String> {
         let mut s = self.undo.pop()?;
-        apply(doc, &mut s.change, true);
+        self.last_rect = apply(doc, &mut s.change, true);
         let label = s.label.clone();
         self.redo.push(s);
         self.generation += 1;
@@ -267,7 +271,7 @@ impl History {
 
     pub fn redo(&mut self, doc: &mut Document) -> Option<String> {
         let mut s = self.redo.pop()?;
-        apply(doc, &mut s.change, false);
+        self.last_rect = apply(doc, &mut s.change, false);
         let label = s.label.clone();
         self.undo.push(s);
         self.generation += 1;
@@ -302,18 +306,23 @@ fn changed_bounds(a: &Pixmap, b: &Pixmap, r: Rect) -> Option<Rect> {
     Some(Rect::new(left as i32, top, (right - left) as i32, bottom - top + 1))
 }
 
-fn apply(doc: &mut Document, c: &mut Change, undo: bool) {
+/// Returns the rectangle changed, or `None` when the change was structural.
+fn apply(doc: &mut Document, c: &mut Change, undo: bool) -> Option<Rect> {
     match c {
         Change::Patch { layer, x, y, pixels } => {
             // Swap: the document gets the stored pixels and the patch keeps what was there.
+            let r = Rect::new(*x, *y, pixels.width() as i32, pixels.height() as i32);
             if let Some(l) = doc.layers.get_mut(*layer) {
-                let r = Rect::new(*x, *y, pixels.width() as i32, pixels.height() as i32);
                 let current = raster::copy_rect(&l.pixels, r);
                 raster::put_rect(l.pixels_mut(), pixels, *x, *y);
                 *pixels = current;
             }
+            Some(r)
         }
-        Change::Doc { before, after } => doc.restore(if undo { (**before).clone() } else { (**after).clone() }),
+        Change::Doc { before, after } => {
+            doc.restore(if undo { (**before).clone() } else { (**after).clone() });
+            None
+        }
     }
 }
 

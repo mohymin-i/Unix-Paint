@@ -341,6 +341,34 @@ pub fn resize(p: &Pixmap, nw: u32, nh: u32) -> Pixmap {
     out
 }
 
+/// A small preview of `p`, each pixel the average of a 3 x 3 grid of samples. Much cheaper than
+/// `resize` for big pictures (it never touches most of the pixels).
+pub fn thumbnail(p: &Pixmap, tw: u32, th: u32) -> Pixmap {
+    let (tw, th) = (tw.max(1), th.max(1));
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    let (sx, sy) = (w as f32 / tw as f32, h as f32 / th as f32);
+    let src = p.pixels();
+    let mut out = new_pixmap(tw, th);
+    for (i, px) in out.pixels_mut().iter_mut().enumerate() {
+        let (ox, oy) = ((i as u32 % tw) as f32, (i as u32 / tw) as f32);
+        let mut acc = [0u32; 4];
+        for j in 0..3 {
+            for k in 0..3 {
+                let x = (((ox + (k as f32 + 0.5) / 3.0) * sx) as usize).min(w - 1);
+                let y = (((oy + (j as f32 + 0.5) / 3.0) * sy) as usize).min(h - 1);
+                let c = src[y * w + x];
+                acc[0] += c.red() as u32;
+                acc[1] += c.green() as u32;
+                acc[2] += c.blue() as u32;
+                acc[3] += c.alpha() as u32;
+            }
+        }
+        let a = (acc[3] / 9) as u8;
+        *px = PremultipliedColorU8::from_rgba(((acc[0] / 9) as u8).min(a), ((acc[1] / 9) as u8).min(a), ((acc[2] / 9) as u8).min(a), a).unwrap();
+    }
+    out
+}
+
 /// Nearest-neighbour resize (used for scaling selections while dragging, like Paint does).
 pub fn resize_nearest(p: &Pixmap, nw: u32, nh: u32) -> Pixmap {
     let nw = nw.max(1);

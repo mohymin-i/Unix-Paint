@@ -191,6 +191,46 @@ impl Document {
         out
     }
 
+    /// A small preview of the flattened picture, `tw` x `th`, sampled straight from the layers
+    /// (a 3 x 3 grid per preview pixel) without compositing the full-size picture.
+    pub fn thumbnail(&self, tw: u32, th: u32) -> Pixmap {
+        let (tw, th) = (tw.max(1), th.max(1));
+        let mut out = raster::new_pixmap(tw, th);
+        let layers: Vec<&Pixmap> = self.layers.iter().filter(|l| l.visible).map(|l| &*l.pixels).collect();
+        let bg = self.background_visible.then(|| self.background.premul());
+        let (sx, sy) = (self.width as f32 / tw as f32, self.height as f32 / th as f32);
+        let w = self.width as usize;
+        for (i, px) in out.pixels_mut().iter_mut().enumerate() {
+            let (ox, oy) = ((i as u32 % tw) as f32, (i as u32 / tw) as f32);
+            let mut acc = [0u32; 4];
+            for j in 0..3 {
+                for k in 0..3 {
+                    let x = (((ox + (k as f32 + 0.5) / 3.0) * sx) as usize).min(self.width as usize - 1);
+                    let y = (((oy + (j as f32 + 0.5) / 3.0) * sy) as usize).min(self.height as usize - 1);
+                    // Source-over through the visible layers, premultiplied.
+                    let mut c = bg.map(|b| [b.red() as u32, b.green() as u32, b.blue() as u32, b.alpha() as u32]).unwrap_or([0; 4]);
+                    for l in &layers {
+                        let p = l.pixels()[y * w + x];
+                        let ia = 255 - p.alpha() as u32;
+                        c = [
+                            p.red() as u32 + c[0] * ia / 255,
+                            p.green() as u32 + c[1] * ia / 255,
+                            p.blue() as u32 + c[2] * ia / 255,
+                            p.alpha() as u32 + c[3] * ia / 255,
+                        ];
+                    }
+                    for n in 0..4 {
+                        acc[n] += c[n];
+                    }
+                }
+            }
+            let a = (acc[3] / 9).min(255) as u8;
+            let ch = |v: u32| ((v / 9).min(255) as u8).min(a);
+            *px = tiny_skia::PremultipliedColorU8::from_rgba(ch(acc[0]), ch(acc[1]), ch(acc[2]), a).unwrap();
+        }
+        out
+    }
+
     /// Flattened image of the whole document (what gets saved to flat formats).
     pub fn flatten(&self) -> Pixmap {
         self.composite(self.bounds(), &[])
@@ -275,6 +315,24 @@ mod tests {
         let c = d.composite(d.bounds(), &[o]);
         assert_eq!(raster::get_pixel(&c, 2, 2), Some(Rgba::WHITE));
         assert_eq!(raster::get_pixel(&c, 1, 2), Some(Rgba::BLACK));
+    }
+
+    #[test]
+    fn thumbnail_matches_the_flattened_picture() {
+        let mut d = Document::new(40, 20);
+        d.layers[0].pixels_mut().fill(Rgba::rgb(255, 0, 0).to_skia());
+        let mut top = Layer::new("2", 40, 20);
+        for y in 0..20 {
+            for x in 20..40 {
+                top.pixels_mut().pixels_mut()[y * 40 + x] = Rgba::rgb(0, 0, 255).premul();
+            }
+        }
+        d.layers.push(top);
+        let t = d.thumbnail(4, 2);
+        assert_eq!(raster::get_pixel(&t, 0, 0), Some(Rgba::rgb(255, 0, 0)));
+        assert_eq!(raster::get_pixel(&t, 3, 1), Some(Rgba::rgb(0, 0, 255)));
+        d.layers[1].visible = false;
+        assert_eq!(raster::get_pixel(&d.thumbnail(4, 2), 3, 1), Some(Rgba::rgb(255, 0, 0)));
     }
 
     #[test]

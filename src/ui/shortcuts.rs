@@ -127,7 +127,7 @@ pub fn run(app: &mut PaintApp, ctx: &egui::Context, a: Action) {
         Action::MergeDown => app.merge_down(),
     }
     if matches!(a, Action::Bold | Action::Italic | Action::Underline | Action::Strikethrough) {
-        app.invalidate_all();
+        app.invalidate_text();
     }
 }
 
@@ -162,8 +162,8 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
     // Esc always finishes or cancels what's in progress (not a configurable shortcut).
     if sc(ctx, Modifiers::NONE, Key::Escape) {
         if let Some(s) = app.stroke.take() {
+            app.invalidate(s.stroke.bbox);
             app.stroke_buffers = Some(s.stroke.into_buffers());
-            app.invalidate_all();
         } else if let Some(s) = app.shape.as_mut() {
             if s.kind == crate::shapes::ShapeKind::Polygon && !s.closed {
                 s.pts.pop();
@@ -266,7 +266,7 @@ fn text_keys(app: &mut PaintApp, ctx: &egui::Context) {
         }
     }
     if consumed {
-        app.invalidate_all();
+        app.invalidate_text();
     }
     // While typing, plain keys (tool letters, Delete, arrows, Esc) must not reach the global
     // handler; clipboard events were handled above.

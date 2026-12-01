@@ -174,8 +174,9 @@ fn selection_group(app: &mut PaintApp, ui: &mut Ui) {
                 app.settings.transparent_selection = !app.settings.transparent_selection;
                 if let Some(s) = app.selection.as_mut() {
                     s.invalidate_key();
+                    let r = s.dest.union(&s.src).inflate(2);
+                    app.invalidate(r);
                 }
-                app.invalidate_all();
             }
         });
     });
@@ -750,7 +751,7 @@ fn text_bar(app: &mut PaintApp, ui: &mut Ui) {
                     if let Some(t) = app.text.as_mut() {
                         t.layout(&mut app.text_engine, &app.settings.text, app.doc.dpi);
                     }
-                    app.invalidate_all();
+                    app.invalidate_text();
                 }
             });
         });

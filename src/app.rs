@@ -277,6 +277,14 @@ impl PaintApp {
         self.full_dirty = true;
     }
 
+    /// Redraw the text box's area (typing, formatting).
+    pub fn invalidate_text(&mut self) {
+        if let Some(t) = &self.text {
+            let r = Rect::new(t.x.floor() as i32 - 2, t.y.floor() as i32 - 2, t.w.ceil() as i32 + 6, t.h.ceil() as i32 + 6);
+            self.invalidate(r);
+        }
+    }
+
     pub fn set_theme(&mut self, ctx: &egui::Context, pref: ThemePref) {
         self.settings.theme = pref;
         let dark = match pref {
@@ -659,7 +667,7 @@ impl PaintApp {
         // Inside a text box, Ctrl+Z first takes back the typing, a word at a time.
         if let Some(t) = self.text.as_mut() {
             if t.undo_edit() {
-                self.invalidate_all();
+                self.invalidate_text();
                 return;
             }
         }
@@ -713,7 +721,11 @@ impl PaintApp {
     }
 
     fn after_history(&mut self, before: (u32, u32)) {
-        self.invalidate_all();
+        // A pixel patch only redraws its rectangle; structural changes redraw everything.
+        match self.history.last_rect {
+            Some(r) if before == (self.doc.width, self.doc.height) => self.invalidate(r),
+            _ => self.invalidate_all(),
+        }
         if before != (self.doc.width, self.doc.height) {
             self.canvas.resize_drag = None;
         }
@@ -749,7 +761,7 @@ impl PaintApp {
             if let Some(s) = t.selected_text() {
                 let _ = io::clipboard_set_text(s);
                 t.backspace(); // removes the selected range
-                self.invalidate_all();
+                self.invalidate_text();
             }
             return;
         }
@@ -820,8 +832,8 @@ impl PaintApp {
         }
         self.commit_pending();
         self.set_tool(Tool::Select);
+        // A marquee is drawn over the canvas; the picture itself doesn't change.
         self.selection = Some(Selection::rect(self.doc.bounds()));
-        self.invalidate_all();
     }
 
     pub fn invert_selection(&mut self) {
@@ -834,11 +846,12 @@ impl PaintApp {
         let mut s = s;
         if s.is_lifted() {
             let key = self.transparent_key();
-            s.commit(&mut self.doc, key);
+            if let Some(r) = s.commit(&mut self.doc, key) {
+                self.invalidate(r.inflate(2));
+            }
             self.history.end_selection(&self.doc, s.action);
         }
         self.selection = s.inverted(self.doc.width, self.doc.height);
-        self.invalidate_all();
     }
 
     pub fn crop(&mut self) {
@@ -1231,11 +1244,13 @@ impl PaintApp {
 
     pub fn thumbnail_texture(&mut self, ctx: &egui::Context) -> TextureHandle {
         if self.thumb_tex.is_none() || self.thumb_gen != self.history.generation {
-            let flat = self.doc.flatten();
             let s = (256.0 / self.doc.width.max(self.doc.height) as f32).min(1.0);
-            let t = raster::resize(&flat, ((self.doc.width as f32 * s) as u32).max(1), ((self.doc.height as f32 * s) as u32).max(1));
+            let t = self.doc.thumbnail(((self.doc.width as f32 * s) as u32).max(1), ((self.doc.height as f32 * s) as u32).max(1));
             let img = ColorImage::from_rgba_premultiplied([t.width() as usize, t.height() as usize], t.data());
-            self.thumb_tex = Some(ctx.load_texture("thumb", img, TextureOptions::LINEAR));
+            match self.thumb_tex.as_mut() {
+                Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                None => self.thumb_tex = Some(ctx.load_texture("thumb", img, TextureOptions::LINEAR)),
+            }
             self.thumb_gen = self.history.generation;
         }
         self.thumb_tex.clone().unwrap()
@@ -1248,17 +1263,21 @@ impl PaintApp {
         self.layer_thumbs_gen = self.history.generation;
         let s = (64.0 / self.doc.width.max(self.doc.height) as f32).min(1.0);
         let (tw, th) = (((self.doc.width as f32 * s) as u32).max(1), ((self.doc.height as f32 * s) as u32).max(1));
-        self.layer_thumbs = self
-            .doc
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                let t = raster::resize(&l.pixels, tw, th);
-                let img = ColorImage::from_rgba_premultiplied([tw as usize, th as usize], t.data());
-                Some(ctx.load_texture(format!("layer{i}"), img, TextureOptions::LINEAR))
-            })
-            .collect();
+        // Sampled, not resized from full size: cheap enough to redo after every edit. Existing
+        // textures are updated in place.
+        let mut old = std::mem::take(&mut self.layer_thumbs).into_iter();
+        for (i, l) in self.doc.layers.iter().enumerate() {
+            let t = raster::thumbnail(&l.pixels, tw, th);
+            let img = ColorImage::from_rgba_premultiplied([tw as usize, th as usize], t.data());
+            let tex = match old.next().flatten() {
+                Some(mut tex) => {
+                    tex.set(img, TextureOptions::LINEAR);
+                    tex
+                }
+                None => ctx.load_texture(format!("layer{i}"), img, TextureOptions::LINEAR),
+            };
+            self.layer_thumbs.push(Some(tex));
+        }
     }
 
     pub fn checker_texture(&mut self, ctx: &egui::Context) -> TextureHandle {
