@@ -5,6 +5,7 @@ use crate::app::{PaintApp, Tool};
 use crate::brush::{BrushKind, Media, Stroke};
 use crate::color::{DEFAULT_PALETTE, Rgba};
 use crate::icons as ic;
+use crate::keymap::{self, Action};
 use crate::shapes::{self, ShapeKind};
 use crate::ui::dialogs::Dialog;
 use egui::{Color32, FontId, Pos2, Rect, Response, Sense, Stroke as EStroke, Ui, Vec2, pos2, vec2};
@@ -49,7 +50,7 @@ pub fn icon_button(ui: &mut Ui, icon: &str, selected: bool, size: f32, tip: &str
     }
     let fs = if size >= BIG { 22.0 } else { 17.0 };
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(fs), pal.text);
-    resp.on_hover_text(crate::ui::shortcut_label(tip))
+    resp.on_hover_text(tip)
 }
 
 /// A button with a drop-down caret; returns the response to anchor a popup on.
@@ -96,9 +97,17 @@ fn group(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.painter().line_segment([pos2(r.center().x, r.top() + 8.0), pos2(r.center().x, r.bottom() - 6.0)], EStroke::new(1.0, pal.border));
 }
 
+fn keys(app: &PaintApp, a: Action) -> String {
+    keymap::label(&app.settings.shortcuts, a)
+}
+
+fn tip(app: &PaintApp, text: &str, a: Action) -> String {
+    keymap::tip(&app.settings.shortcuts, text, a)
+}
+
 fn menu_item(ui: &mut Ui, icon: &str, label: &str, shortcut: &str) -> bool {
     let text = format!("{icon}  {label}");
-    let b = egui::Button::new(text).shortcut_text(crate::ui::shortcut_label(shortcut)).min_size(vec2(200.0, 26.0));
+    let b = egui::Button::new(text).shortcut_text(shortcut).min_size(vec2(200.0, 26.0));
     ui.add(b).clicked()
 }
 
@@ -151,13 +160,13 @@ fn selection_group(app: &mut PaintApp, ui: &mut Ui) {
             }
             ui.separator();
             ui.label(egui::RichText::new("Selection options").small().color(pal.text_dim));
-            if menu_item(ui, ic::SELECTION_ALL, "Select all", "Ctrl+A") {
+            if menu_item(ui, ic::SELECTION_ALL, "Select all", &keys(app, Action::SelectAll)) {
                 app.select_all();
             }
-            if menu_item(ui, ic::SELECTION_INVERSE, "Invert selection", "") {
+            if menu_item(ui, ic::SELECTION_INVERSE, "Invert selection", &keys(app, Action::InvertSelection)) {
                 app.invert_selection();
             }
-            if menu_item(ui, ic::TRASH, "Delete", "Del") {
+            if menu_item(ui, ic::TRASH, "Delete", &keys(app, Action::DeleteSelection)) {
                 app.delete_selection();
             }
             let label = format!("Transparent selection{}", if app.settings.transparent_selection { "  ✓" } else { "" });
@@ -177,10 +186,10 @@ fn image_group(app: &mut PaintApp, ui: &mut Ui) {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
             ui.horizontal(|ui| {
-                if icon_button(ui, ic::CROP, false, SMALL + 2.0, "Crop (Ctrl+Shift+X)").clicked() {
+                if icon_button(ui, ic::CROP, false, SMALL + 2.0, &tip(app, "Crop", Action::Crop)).clicked() {
                     app.crop();
                 }
-                if icon_button(ui, ic::ARROWS_OUT_SIMPLE, false, SMALL + 2.0, "Resize and skew (Ctrl+W)").clicked() {
+                if icon_button(ui, ic::ARROWS_OUT_SIMPLE, false, SMALL + 2.0, &tip(app, "Resize and skew", Action::Resize)).clicked() {
                     app.dialog = Some(Dialog::resize(app));
                 }
             });
@@ -190,7 +199,7 @@ fn image_group(app: &mut PaintApp, ui: &mut Ui) {
                     p.text(r.center() + vec2(0.0, 4.0), egui::Align2::CENTER_CENTER, ic::ARROW_CLOCKWISE, FontId::proportional(15.0), pal.text);
                 });
                 rotate_menu(app, &resp);
-                if icon_button(ui, ic::CIRCLE_HALF, false, SMALL + 2.0, "Invert colors (Ctrl+Shift+I)").clicked() {
+                if icon_button(ui, ic::CIRCLE_HALF, false, SMALL + 2.0, &tip(app, "Invert colors", Action::InvertColors)).clicked() {
                     app.invert_colors();
                 }
             });
@@ -201,23 +210,23 @@ fn image_group(app: &mut PaintApp, ui: &mut Ui) {
 pub fn rotate_menu(app: &mut PaintApp, resp: &Response) {
     egui::Popup::menu(resp).show(|ui| {
         ui.set_min_width(220.0);
-        if menu_item(ui, ic::ARROW_CLOCKWISE, "Rotate right 90°", "") {
+        if menu_item(ui, ic::ARROW_CLOCKWISE, "Rotate right 90°", &keys(app, Action::RotateRight)) {
             app.rotate(90.0);
         }
-        if menu_item(ui, ic::ARROW_COUNTER_CLOCKWISE, "Rotate left 90°", "") {
+        if menu_item(ui, ic::ARROW_COUNTER_CLOCKWISE, "Rotate left 90°", &keys(app, Action::RotateLeft)) {
             app.rotate(270.0);
         }
-        if menu_item(ui, ic::ARROWS_CLOCKWISE, "Rotate 180°", "") {
+        if menu_item(ui, ic::ARROWS_CLOCKWISE, "Rotate 180°", &keys(app, Action::Rotate180)) {
             app.rotate(180.0);
         }
         if menu_item(ui, ic::SLIDERS_HORIZONTAL, "Custom rotation…", "") {
             app.dialog = Some(Dialog::RotateCustom { angle: 15.0 });
         }
         ui.separator();
-        if menu_item(ui, ic::FLIP_VERTICAL, "Flip vertical", "") {
+        if menu_item(ui, ic::FLIP_VERTICAL, "Flip vertical", &keys(app, Action::FlipVertical)) {
             app.flip(false);
         }
-        if menu_item(ui, ic::FLIP_HORIZONTAL, "Flip horizontal", "") {
+        if menu_item(ui, ic::FLIP_HORIZONTAL, "Flip horizontal", &keys(app, Action::FlipHorizontal)) {
             app.flip(true);
         }
     });
@@ -227,12 +236,12 @@ fn tools_group(app: &mut PaintApp, ui: &mut Ui) {
     group(ui, "Tools", |ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-            let row1 = [(Tool::Pencil, ic::PENCIL_SIMPLE, "Pencil (P)"), (Tool::Fill, ic::PAINT_BUCKET, "Fill with color (F)"), (Tool::Text, ic::TEXT_T, "Text (T)")];
-            let row2 = [(Tool::Eraser, ic::ERASER, "Eraser (E)"), (Tool::Picker, ic::EYEDROPPER, "Color picker (I)"), (Tool::Magnifier, ic::MAGNIFYING_GLASS, "Magnifier (M)")];
+            let row1 = [(Tool::Pencil, ic::PENCIL_SIMPLE, tip(app, "Pencil", Action::Pencil)), (Tool::Fill, ic::PAINT_BUCKET, tip(app, "Fill with color", Action::Fill)), (Tool::Text, ic::TEXT_T, tip(app, "Text", Action::Text))];
+            let row2 = [(Tool::Eraser, ic::ERASER, tip(app, "Eraser", Action::Eraser)), (Tool::Picker, ic::EYEDROPPER, tip(app, "Color picker", Action::Picker)), (Tool::Magnifier, ic::MAGNIFYING_GLASS, tip(app, "Magnifier", Action::Magnifier))];
             for row in [row1, row2] {
                 ui.horizontal(|ui| {
                     for (t, icon, tip) in row {
-                        if icon_button(ui, icon, app.tool == t, SMALL + 2.0, tip).clicked() {
+                        if icon_button(ui, icon, app.tool == t, SMALL + 2.0, &tip).clicked() {
                             app.set_tool(t);
                         }
                     }
@@ -702,6 +711,7 @@ fn text_bar(app: &mut PaintApp, ui: &mut Ui) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let before = app.settings.text.clone();
+                let tips = [tip(app, "Bold", Action::Bold), tip(app, "Italic", Action::Italic), tip(app, "Underline", Action::Underline), tip(app, "Strikethrough", Action::Strikethrough)];
                 let ts = &mut app.settings.text;
                 let fam_label = if ts.family.is_empty() { app.text_engine.default_family.clone() } else { ts.family.clone() };
                 ui.label(egui::RichText::new(ic::TEXT_T).size(16.0));
@@ -717,11 +727,12 @@ fn text_bar(app: &mut PaintApp, ui: &mut Ui) {
                 });
                 ui.add(egui::DragValue::new(&mut ts.size_pt).range(1.0..=999.0).speed(0.25));
                 ui.separator();
+                let [t_bold, t_italic, t_under, t_strike] = &tips;
                 for (flag, icon, tip) in [
-                    (&mut ts.bold, ic::TEXT_B, "Bold (Ctrl+B)"),
-                    (&mut ts.italic, ic::TEXT_ITALIC, "Italic (Ctrl+I)"),
-                    (&mut ts.underline, ic::TEXT_UNDERLINE, "Underline (Ctrl+U)"),
-                    (&mut ts.strikeout, ic::TEXT_STRIKETHROUGH, "Strikethrough"),
+                    (&mut ts.bold, ic::TEXT_B, t_bold),
+                    (&mut ts.italic, ic::TEXT_ITALIC, t_italic),
+                    (&mut ts.underline, ic::TEXT_UNDERLINE, t_under),
+                    (&mut ts.strikeout, ic::TEXT_STRIKETHROUGH, t_strike),
                 ] {
                     if icon_button(ui, icon, *flag, 28.0, tip).clicked() {
                         *flag = !*flag;

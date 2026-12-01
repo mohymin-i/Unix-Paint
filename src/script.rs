@@ -271,6 +271,13 @@ impl PaintApp {
             "smoothedges" => self.settings.smooth_edges = !self.settings.smooth_edges,
             // Crash on purpose, to test crash recovery.
             "panic" => panic!("scripted panic"),
+            // `cmd record ACTION_ID`: in the open shortcut editor, wait for that command's keys
+            // (as clicking its Set button does).
+            "record" => {
+                if let Some(crate::ui::dialogs::Dialog::ShortcutEditor(ed)) = self.dialog.as_mut() {
+                    ed.recording = crate::keymap::ACTIONS.iter().find(|a| Some(a.1) == args.first().copied()).map(|a| a.0);
+                }
+            }
             // Restore the first picture offered by the recovery dialog.
             "restore" => {
                 if let Some(crate::ui::dialogs::Dialog::Recover(entries)) = self.dialog.take() {
@@ -310,7 +317,12 @@ impl PaintApp {
                     "colors" => Some(Dialog::edit_colors(self, false)),
                     "print" => Some(Dialog::print(self)),
                     "about" => Some(Dialog::About),
-                    "shortcuts" => Some(Dialog::Shortcuts),
+                    "shortcuts" => Some(Dialog::shortcut_editor(true)),
+                    // `dialog paintkeys`: the editor with Paint's usual keys filled in.
+                    "paintkeys" => {
+                        self.settings.shortcuts = crate::keymap::paint_preset();
+                        Some(Dialog::shortcut_editor(true))
+                    }
                     "settings" => Some(Dialog::Settings),
                     "pagesetup" => Some(Dialog::page_setup(self)),
                     // `dialog save PATH`: the warning/quality step before writing PATH.

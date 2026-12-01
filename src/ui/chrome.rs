@@ -3,14 +3,24 @@
 use crate::app::{After, PaintApp, ZOOM_LEVELS, ZoomRequest};
 use crate::icons as ic;
 use crate::io::Format;
+use crate::keymap::{self, Action};
 use crate::settings::ThemePref;
 use crate::ui::dialogs::Dialog;
 use crate::ui::toolbar::icon_button;
 use egui::{Color32, FontId, Sense, Stroke as EStroke, Ui, pos2, vec2};
 
 fn item(ui: &mut Ui, icon: &str, label: &str, shortcut: &str) -> bool {
-    let b = egui::Button::new(format!("{icon}  {label}")).shortcut_text(crate::ui::shortcut_label(shortcut)).min_size(vec2(230.0, 26.0));
+    let b = egui::Button::new(format!("{icon}  {label}")).shortcut_text(shortcut).min_size(vec2(230.0, 26.0));
     ui.add(b).clicked()
+}
+
+/// The user's keys for `a`, for a menu ("" when none are set or the shortcut is off).
+fn keys(app: &PaintApp, a: Action) -> String {
+    keymap::label(&app.settings.shortcuts, a)
+}
+
+fn tip(app: &PaintApp, text: &str, a: Action) -> String {
+    keymap::tip(&app.settings.shortcuts, text, a)
 }
 
 fn check_item(ui: &mut Ui, on: bool, label: &str, shortcut: &str) -> bool {
@@ -51,18 +61,20 @@ fn quick_buttons(app: &mut PaintApp, ui: &mut Ui) {
     let pal = app.palette;
     {
         {
-                if icon_button(ui, ic::FLOPPY_DISK, false, 28.0, "Save (Ctrl+S)").clicked() {
+                if icon_button(ui, ic::FLOPPY_DISK, false, 28.0, &tip(app, "Save", Action::Save)).clicked() {
                     app.save();
                 }
                 let can_undo = app.history.can_undo() || app.shape.is_some() || app.text.is_some();
                 ui.add_enabled_ui(can_undo, |ui| {
-                    let tip = app.history.undo_label().map(|l| format!("Undo {l} (Ctrl+Z)")).unwrap_or_else(|| "Undo (Ctrl+Z)".into());
+                    let label = app.history.undo_label().map(|l| format!("Undo {l}")).unwrap_or_else(|| "Undo".into());
+                    let tip = tip(app, &label, Action::Undo);
                     if icon_button(ui, ic::ARROW_U_UP_LEFT, false, 28.0, &tip).clicked() {
                         app.undo();
                     }
                 });
                 ui.add_enabled_ui(app.history.can_redo(), |ui| {
-                    let tip = app.history.redo_label().map(|l| format!("Redo {l} (Ctrl+Y)")).unwrap_or_else(|| "Redo (Ctrl+Y)".into());
+                    let label = app.history.redo_label().map(|l| format!("Redo {l}")).unwrap_or_else(|| "Redo".into());
+                    let tip = tip(app, &label, Action::Redo);
                     if icon_button(ui, ic::ARROW_U_UP_RIGHT, false, 28.0, &tip).clicked() {
                         app.redo();
                     }
@@ -79,17 +91,17 @@ fn quick_buttons(app: &mut PaintApp, ui: &mut Ui) {
 }
 
 fn file_menu(app: &mut PaintApp, ui: &mut Ui) {
-    if item(ui, ic::FILE_PLUS, "New", "Ctrl+N") {
+    if item(ui, ic::FILE_PLUS, "New", &keys(app, Action::New)) {
         app.request(After::New);
     }
-    if item(ui, ic::FOLDER_OPEN, "Open", "Ctrl+O") {
+    if item(ui, ic::FOLDER_OPEN, "Open", &keys(app, Action::Open)) {
         app.request(After::Open(None));
     }
-    if item(ui, ic::APP_WINDOW, "New window", "Ctrl+Shift+W") {
+    if item(ui, ic::APP_WINDOW, "New window", &keys(app, Action::NewWindow)) {
         app.new_window();
     }
     ui.menu_button(format!("{}  Import to canvas", ic::IMAGE_SQUARE), |ui| {
-        if item(ui, ic::FILE_IMAGE, "From a file", "") {
+        if item(ui, ic::FILE_IMAGE, "From a file", &keys(app, Action::ImportFile)) {
             app.import_file();
         }
     });
@@ -105,7 +117,7 @@ fn file_menu(app: &mut PaintApp, ui: &mut Ui) {
         }
     });
     ui.separator();
-    if item(ui, ic::FLOPPY_DISK, "Save", "Ctrl+S") {
+    if item(ui, ic::FLOPPY_DISK, "Save", &keys(app, Action::Save)) {
         app.save();
     }
     ui.menu_button(format!("{}  Save as", ic::FLOPPY_DISK_BACK), |ui| {
@@ -117,10 +129,10 @@ fn file_menu(app: &mut PaintApp, ui: &mut Ui) {
     });
     ui.separator();
     ui.menu_button(format!("{}  Print", ic::PRINTER), |ui| {
-        if item(ui, ic::PRINTER, "Print", "Ctrl+P") {
+        if item(ui, ic::PRINTER, "Print", &keys(app, Action::Print)) {
             app.dialog = Some(Dialog::print(app));
         }
-        if item(ui, ic::FILE_TEXT, "Page setup", "") {
+        if item(ui, ic::FILE_TEXT, "Page setup", &keys(app, Action::PageSetup)) {
             app.dialog = Some(Dialog::page_setup(app));
         }
     });
@@ -136,17 +148,17 @@ fn file_menu(app: &mut PaintApp, ui: &mut Ui) {
         }
     });
     ui.separator();
-    if item(ui, ic::SLIDERS_HORIZONTAL, "Image properties", "Ctrl+E") {
+    if item(ui, ic::SLIDERS_HORIZONTAL, "Image properties", &keys(app, Action::Properties)) {
         app.dialog = Some(Dialog::properties(app));
     }
-    if item(ui, ic::GEAR, "Settings", "Ctrl+,") {
+    if item(ui, ic::GEAR, "Settings", &keys(app, Action::Settings)) {
         app.dialog = Some(Dialog::Settings);
     }
     if item(ui, ic::INFO, "About Paint", "") {
         app.dialog = Some(Dialog::About);
     }
     ui.separator();
-    if item(ui, ic::SIGN_OUT, "Exit", "Alt+F4") {
+    if item(ui, ic::SIGN_OUT, "Exit", &keys(app, Action::Exit)) {
         app.request(After::Exit);
     }
 }
@@ -154,86 +166,86 @@ fn file_menu(app: &mut PaintApp, ui: &mut Ui) {
 fn edit_menu(app: &mut PaintApp, ui: &mut Ui) {
     let undo = app.history.undo_label().map(|l| format!("Undo {l}")).unwrap_or_else(|| "Undo".into());
     let redo = app.history.redo_label().map(|l| format!("Redo {l}")).unwrap_or_else(|| "Redo".into());
-    if item(ui, ic::ARROW_U_UP_LEFT, &undo, "Ctrl+Z") {
+    if item(ui, ic::ARROW_U_UP_LEFT, &undo, &keys(app, Action::Undo)) {
         app.undo();
     }
-    if item(ui, ic::ARROW_U_UP_RIGHT, &redo, "Ctrl+Y") {
+    if item(ui, ic::ARROW_U_UP_RIGHT, &redo, &keys(app, Action::Redo)) {
         app.redo();
     }
     ui.separator();
     let has_sel = app.selection.is_some();
     let has_text_sel = app.text.as_ref().is_some_and(|t| t.selected_text().is_some());
     ui.add_enabled_ui(has_sel || has_text_sel, |ui| {
-        if item(ui, ic::SCISSORS, "Cut", "Ctrl+X") {
+        if item(ui, ic::SCISSORS, "Cut", &keys(app, Action::Cut)) {
             app.cut();
         }
-        if item(ui, ic::COPY, "Copy", "Ctrl+C") {
+        if item(ui, ic::COPY, "Copy", &keys(app, Action::Copy)) {
             app.copy();
         }
     });
-    if item(ui, ic::CLIPBOARD_TEXT, "Paste", "Ctrl+V") {
+    if item(ui, ic::CLIPBOARD_TEXT, "Paste", &keys(app, Action::Paste)) {
         app.paste();
     }
-    if item(ui, ic::FILE_IMAGE, "Paste from file…", "") {
+    if item(ui, ic::FILE_IMAGE, "Paste from file…", &keys(app, Action::ImportFile)) {
         app.import_file();
     }
     ui.separator();
-    if item(ui, ic::SELECTION_ALL, "Select all", "Ctrl+A") {
+    if item(ui, ic::SELECTION_ALL, "Select all", &keys(app, Action::SelectAll)) {
         app.select_all();
     }
-    if item(ui, ic::SELECTION_INVERSE, "Invert selection", "") {
+    if item(ui, ic::SELECTION_INVERSE, "Invert selection", &keys(app, Action::InvertSelection)) {
         app.invert_selection();
     }
     ui.add_enabled_ui(has_sel, |ui| {
-        if item(ui, ic::TRASH, "Delete selection", "Del") {
+        if item(ui, ic::TRASH, "Delete selection", &keys(app, Action::DeleteSelection)) {
             app.delete_selection();
         }
-        if item(ui, ic::CROP, "Crop to selection", "Ctrl+Shift+X") {
+        if item(ui, ic::CROP, "Crop to selection", &keys(app, Action::Crop)) {
             app.crop();
         }
     });
     ui.separator();
-    if item(ui, ic::ARROWS_OUT_SIMPLE, "Resize and skew…", "Ctrl+W") {
+    if item(ui, ic::ARROWS_OUT_SIMPLE, "Resize and skew…", &keys(app, Action::Resize)) {
         app.dialog = Some(Dialog::resize(app));
     }
-    if item(ui, ic::CIRCLE_HALF, "Invert colors", "Ctrl+Shift+I") {
+    if item(ui, ic::CIRCLE_HALF, "Invert colors", &keys(app, Action::InvertColors)) {
         app.invert_colors();
     }
-    if item(ui, ic::BROOM, "Clear image", "Ctrl+Shift+N") {
+    if item(ui, ic::BROOM, "Clear image", &keys(app, Action::ClearImage)) {
         app.clear_image();
     }
 }
 
 fn view_menu(app: &mut PaintApp, ui: &mut Ui) {
-    if item(ui, ic::MAGNIFYING_GLASS_PLUS, "Zoom in", "Ctrl++") {
+    if item(ui, ic::MAGNIFYING_GLASS_PLUS, "Zoom in", &keys(app, Action::ZoomIn)) {
         app.zoom_in(None);
     }
-    if item(ui, ic::MAGNIFYING_GLASS_MINUS, "Zoom out", "Ctrl+-") {
+    if item(ui, ic::MAGNIFYING_GLASS_MINUS, "Zoom out", &keys(app, Action::ZoomOut)) {
         app.zoom_out(None);
     }
-    if item(ui, ic::FRAME_CORNERS, "Fit to window", "Ctrl+0") {
+    if item(ui, ic::FRAME_CORNERS, "Fit to window", &keys(app, Action::FitToWindow)) {
         app.zoom_request = Some(ZoomRequest::Fit);
     }
-    if item(ui, ic::SQUARE, "Actual size (100%)", "Ctrl+1") {
+    if item(ui, ic::SQUARE, "Actual size (100%)", &keys(app, Action::ActualSize)) {
         app.zoom_request = Some(ZoomRequest::To(1.0));
     }
     ui.separator();
-    if check_item(ui, app.settings.show_rulers, "Rulers", "Ctrl+R") {
+    if check_item(ui, app.settings.show_rulers, "Rulers", &keys(app, Action::Rulers)) {
         app.settings.show_rulers = !app.settings.show_rulers;
     }
-    if check_item(ui, app.settings.show_grid, "Gridlines", "Ctrl+G") {
+    if check_item(ui, app.settings.show_grid, "Gridlines", &keys(app, Action::Gridlines)) {
         app.settings.show_grid = !app.settings.show_grid;
     }
-    if check_item(ui, app.settings.show_status_bar, "Status bar", "") {
+    if check_item(ui, app.settings.show_status_bar, "Status bar", &keys(app, Action::StatusBar)) {
         app.settings.show_status_bar = !app.settings.show_status_bar;
     }
-    if check_item(ui, app.show_thumbnail, "Thumbnail", "") {
+    if check_item(ui, app.show_thumbnail, "Thumbnail", &keys(app, Action::Thumbnail)) {
         app.show_thumbnail = !app.show_thumbnail;
     }
-    if check_item(ui, app.settings.show_layers, "Layers panel", "") {
+    if check_item(ui, app.settings.show_layers, "Layers panel", &keys(app, Action::LayersPanel)) {
         app.settings.show_layers = !app.settings.show_layers;
     }
-    if item(ui, ic::CORNERS_OUT, "Full screen", "F11") {
+    if item(ui, ic::CORNERS_OUT, "Full screen", &keys(app, Action::FullScreen)) {
         app.fullscreen = true;
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
     }
@@ -246,8 +258,8 @@ fn view_menu(app: &mut PaintApp, ui: &mut Ui) {
             }
         }
     });
-    if item(ui, ic::KEYBOARD, "Keyboard shortcuts", "F1") {
-        app.dialog = Some(Dialog::Shortcuts);
+    if item(ui, ic::KEYBOARD, "Keyboard shortcuts", &keys(app, Action::ShortcutEditor)) {
+        app.dialog = Some(Dialog::shortcut_editor(false));
     }
 }
 
@@ -287,10 +299,10 @@ pub fn status_bar(app: &mut PaintApp, ui: &mut Ui) {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if icon_button(ui, ic::FRAME_CORNERS, false, 24.0, "Fit to window (Ctrl+0)").clicked() {
+                    if icon_button(ui, ic::FRAME_CORNERS, false, 24.0, &tip(app, "Fit to window", Action::FitToWindow)).clicked() {
                         app.zoom_request = Some(ZoomRequest::Fit);
                     }
-                    if icon_button(ui, ic::MAGNIFYING_GLASS_PLUS, false, 24.0, "Zoom in").clicked() {
+                    if icon_button(ui, ic::MAGNIFYING_GLASS_PLUS, false, 24.0, &tip(app, "Zoom in", Action::ZoomIn)).clicked() {
                         app.zoom_in(None);
                     }
                     let mut lz = app.zoom.log2();
@@ -298,7 +310,7 @@ pub fn status_bar(app: &mut PaintApp, ui: &mut Ui) {
                     if r.changed() {
                         app.zoom_request = Some(ZoomRequest::To(2f32.powf(lz)));
                     }
-                    if icon_button(ui, ic::MAGNIFYING_GLASS_MINUS, false, 24.0, "Zoom out").clicked() {
+                    if icon_button(ui, ic::MAGNIFYING_GLASS_MINUS, false, 24.0, &tip(app, "Zoom out", Action::ZoomOut)).clicked() {
                         app.zoom_out(None);
                     }
                     egui::ComboBox::from_id_salt("zoom-combo")

@@ -1,50 +1,134 @@
-//! Keyboard handling: Paint's shortcuts plus text-box editing.
+//! Keyboard handling: the user's own shortcuts (see `keymap`), the keys that always work
+//! (Esc, arrow-key nudging), and text-box editing.
 
 use crate::app::{After, PaintApp, Tool, ZoomRequest};
+use crate::keymap::{self, Action};
 use crate::ui::dialogs::Dialog;
-use egui::{Key, KeyboardShortcut, Modifiers};
+use egui::{Key, Modifiers};
 
-pub const LIST: &[(&str, &str)] = &[
-    ("Ctrl+N", "New"),
-    ("Ctrl+O", "Open"),
-    ("Ctrl+Shift+W", "New window"),
-    ("Ctrl+S", "Save"),
-    ("Ctrl+Shift+S / F12", "Save as"),
-    ("Ctrl+P", "Print"),
-    ("Ctrl+E", "Image properties"),
-    ("Ctrl+,", "Settings"),
-    ("Ctrl+Z", "Undo"),
-    ("Ctrl+Y / Ctrl+Shift+Z", "Redo"),
-    ("Ctrl+X / C / V", "Cut / Copy / Paste"),
-    ("Ctrl+A", "Select all"),
-    ("Delete", "Delete selection"),
-    ("Esc", "Finish / cancel the current object"),
-    ("Arrow keys", "Nudge selection (Shift: 10 px)"),
-    ("Ctrl+Shift+X", "Crop to selection"),
-    ("Ctrl+W", "Resize and skew"),
-    ("Ctrl+Shift+I", "Invert colors"),
-    ("Ctrl+Shift+N", "Clear image"),
-    ("Ctrl+R", "Rulers"),
-    ("Ctrl+G", "Gridlines"),
-    ("Ctrl++ / Ctrl+PgUp", "Zoom in"),
-    ("Ctrl+- / Ctrl+PgDn", "Zoom out"),
-    ("Ctrl+0", "Fit to window"),
-    ("Ctrl+1", "Actual size"),
-    ("Ctrl+wheel", "Zoom at pointer"),
+/// Mouse and modifier gestures, which aren't shortcuts and can't be changed (listed in the
+/// shortcut editor for reference).
+pub const GESTURES: &[(&str, &str)] = &[
+    ("Esc", "Finish or cancel the current object, deselect, leave full screen"),
+    ("Arrow keys", "Nudge a selection (Shift: 10 px)"),
+    ("Shift while drawing", "Constrain lines to 45°, shapes to squares and circles"),
+    ("Shift while resizing", "Keep a selection's proportions"),
+    ("Right mouse button", "Draw with color 2; with the eraser, replace color 1 by color 2"),
+    ("Ctrl+drag a selection", "Stamp a copy"),
+    ("Shift+drag a selection", "Leave a trail of copies"),
+    ("Ctrl+wheel / pinch", "Zoom at the pointer"),
     ("Space+drag / middle drag", "Pan"),
-    ("[ / ]", "Decrease / increase size"),
-    ("F11", "Full screen"),
-    ("Ctrl+B / I / U", "Bold / italic / underline (text)"),
-    ("Shift while drawing", "Constrain lines to 45°, shapes to squares"),
-    ("Shift while resizing", "Keep a selection's or pasted picture's proportions"),
-    ("Right mouse button", "Draw with color 2"),
-    ("Ctrl+drag selection", "Stamp a copy"),
-    ("P B T E I M S", "Pencil, Brush, Text, Eraser, Picker, Magnifier, Select"),
-    ("F1", "This list"),
 ];
 
 fn sc(ctx: &egui::Context, m: Modifiers, k: Key) -> bool {
-    ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)))
+    ctx.input_mut(|i| i.consume_key(m, k))
+}
+
+/// Take the key presses this frame that match one of the user's shortcuts, in order.
+fn take_actions(app: &PaintApp, ctx: &egui::Context) -> Vec<Action> {
+    let map = &app.settings.shortcuts;
+    if map.is_empty() {
+        return Vec::new();
+    }
+    let bound: Vec<(Action, &keymap::Combo)> =
+        keymap::ACTIONS.iter().filter_map(|&(a, ..)| keymap::active(map, a).map(|c| (a, c))).collect();
+    let mut out = Vec::new();
+    ctx.input_mut(|i| {
+        i.events.retain(|e| {
+            let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = e else { return true };
+            match bound.iter().find(|(_, c)| c.matches(*key, *modifiers)) {
+                Some(&(a, _)) => {
+                    if !*repeat || a.repeats() {
+                        out.push(a);
+                    }
+                    false
+                }
+                None => true,
+            }
+        });
+    });
+    out
+}
+
+/// Run a command (from a shortcut; menus call the same `PaintApp` methods).
+pub fn run(app: &mut PaintApp, ctx: &egui::Context, a: Action) {
+    match a {
+        Action::New => app.request(After::New),
+        Action::Open => app.request(After::Open(None)),
+        Action::NewWindow => app.new_window(),
+        Action::Save => {
+            app.save();
+        }
+        Action::SaveAs => {
+            app.save_as(None);
+        }
+        Action::Print => app.dialog = Some(Dialog::print(app)),
+        Action::PageSetup => app.dialog = Some(Dialog::page_setup(app)),
+        Action::ImportFile => app.import_file(),
+        Action::Properties => app.dialog = Some(Dialog::properties(app)),
+        Action::Settings => app.dialog = Some(Dialog::Settings),
+        Action::Exit => app.request(After::Exit),
+        Action::Undo => app.undo(),
+        Action::Redo => app.redo(),
+        Action::Cut => app.cut(),
+        Action::Copy => app.copy(),
+        Action::Paste => app.paste(),
+        Action::SelectAll => app.select_all(),
+        Action::InvertSelection => app.invert_selection(),
+        Action::DeleteSelection => app.delete_selection(),
+        Action::Crop => app.crop(),
+        Action::Resize => app.dialog = Some(Dialog::resize(app)),
+        Action::RotateRight => app.rotate(90.0),
+        Action::RotateLeft => app.rotate(270.0),
+        Action::Rotate180 => app.rotate(180.0),
+        Action::FlipHorizontal => app.flip(true),
+        Action::FlipVertical => app.flip(false),
+        Action::InvertColors => app.invert_colors(),
+        Action::ClearImage => app.clear_image(),
+        Action::ZoomIn => app.zoom_in(None),
+        Action::ZoomOut => app.zoom_out(None),
+        Action::FitToWindow => app.zoom_request = Some(ZoomRequest::Fit),
+        Action::ActualSize => app.zoom_request = Some(ZoomRequest::To(1.0)),
+        Action::Rulers => app.settings.show_rulers = !app.settings.show_rulers,
+        Action::Gridlines => app.settings.show_grid = !app.settings.show_grid,
+        Action::StatusBar => app.settings.show_status_bar = !app.settings.show_status_bar,
+        Action::Thumbnail => app.show_thumbnail = !app.show_thumbnail,
+        Action::LayersPanel => app.settings.show_layers = !app.settings.show_layers,
+        Action::FullScreen => {
+            app.fullscreen = !app.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(app.fullscreen));
+        }
+        Action::ShortcutEditor => app.dialog = Some(Dialog::shortcut_editor(false)),
+        Action::Select => {
+            app.settings.free_form_select = false;
+            app.set_tool(Tool::Select);
+        }
+        Action::FreeFormSelect => {
+            app.settings.free_form_select = true;
+            app.set_tool(Tool::Select);
+        }
+        Action::Pencil => app.set_tool(Tool::Pencil),
+        Action::Fill => app.set_tool(Tool::Fill),
+        Action::Text => app.set_tool(Tool::Text),
+        Action::Eraser => app.set_tool(Tool::Eraser),
+        Action::Picker => app.set_tool(Tool::Picker),
+        Action::Magnifier => app.set_tool(Tool::Magnifier),
+        Action::Brush => app.set_tool(Tool::Brush),
+        Action::Shapes => app.set_tool(Tool::Shape),
+        Action::SizeDown => app.adjust_size(-1.0),
+        Action::SizeUp => app.adjust_size(1.0),
+        Action::Bold => app.settings.text.bold = !app.settings.text.bold,
+        Action::Italic => app.settings.text.italic = !app.settings.text.italic,
+        Action::Underline => app.settings.text.underline = !app.settings.text.underline,
+        Action::Strikethrough => app.settings.text.strikeout = !app.settings.text.strikeout,
+        Action::AddLayer => app.add_layer(),
+        Action::DuplicateLayer => app.duplicate_layer(),
+        Action::DeleteLayer => app.delete_layer(),
+        Action::MergeDown => app.merge_down(),
+    }
+    if matches!(a, Action::Bold | Action::Italic | Action::Underline | Action::Strikethrough) {
+        app.invalidate_all();
+    }
 }
 
 pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
@@ -53,86 +137,32 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
     }
     // Leave keys alone while an egui text field (font size box, a number being typed into a
     // DragValue, ...) has focus. Other focused widgets (a button reached with Tab) must not
-    // switch every shortcut off.
+    // switch the shortcuts off.
     if ctx.text_edit_focused() {
         return;
     }
-    let cmd = Modifiers::COMMAND;
-    let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
-
-    // macOS keeps F11 for "Show Desktop", so full screen also answers to its usual ⌃⌘F.
-    let fullscreen_key = |ctx: &egui::Context| {
-        sc(ctx, Modifiers::NONE, Key::F11) || (cfg!(target_os = "macos") && sc(ctx, Modifiers::MAC_CMD | Modifiers::CTRL, Key::F))
-    };
-    if app.fullscreen && (sc(ctx, Modifiers::NONE, Key::Escape) || fullscreen_key(ctx)) {
+    if app.fullscreen && sc(ctx, Modifiers::NONE, Key::Escape) {
         app.fullscreen = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         return;
     }
 
+    // Typing goes to the text box first; it passes on keys with Ctrl/⌘ and function keys.
     if app.text.is_some() {
         text_keys(app, ctx);
     }
 
-    // `consume_shortcut` ignores extra Shift/Alt, so every Ctrl+Shift chord has to be tested
-    // before the plain Ctrl chord on the same key (Ctrl+Shift+N must not run "New").
-    if sc(ctx, cmd_shift, Key::S) || sc(ctx, Modifiers::NONE, Key::F12) {
-        app.save_as(None);
-    } else if sc(ctx, cmd_shift, Key::Z) {
-        app.redo();
-    } else if sc(ctx, cmd_shift, Key::X) {
-        app.crop();
-    } else if sc(ctx, cmd_shift, Key::I) {
-        app.invert_colors();
-    } else if sc(ctx, cmd_shift, Key::N) {
-        app.clear_image();
-    } else if sc(ctx, cmd_shift, Key::W) {
-        app.new_window();
-    } else if sc(ctx, cmd, Key::N) {
-        app.request(After::New);
-    } else if sc(ctx, cmd, Key::O) {
-        app.request(After::Open(None));
-    } else if sc(ctx, cmd, Key::S) {
-        app.save();
-    } else if sc(ctx, cmd, Key::P) {
-        app.dialog = Some(Dialog::print(app));
-    } else if sc(ctx, cmd, Key::E) {
-        app.dialog = Some(Dialog::properties(app));
-    } else if sc(ctx, cmd, Key::Comma) {
-        app.dialog = Some(Dialog::Settings);
-    } else if sc(ctx, cmd, Key::Y) {
-        app.redo();
-    } else if sc(ctx, cmd, Key::Z) {
-        app.undo();
-    } else if sc(ctx, cmd, Key::A) {
-        app.select_all();
-    } else if sc(ctx, cmd, Key::W) {
-        app.dialog = Some(Dialog::resize(app));
-    } else if sc(ctx, cmd, Key::R) {
-        app.settings.show_rulers = !app.settings.show_rulers;
-    } else if sc(ctx, cmd, Key::G) {
-        app.settings.show_grid = !app.settings.show_grid;
-    } else if sc(ctx, cmd, Key::PageUp) || sc(ctx, cmd, Key::Plus) || sc(ctx, cmd, Key::Equals) {
-        app.zoom_in(None);
-    } else if sc(ctx, cmd, Key::PageDown) || sc(ctx, cmd, Key::Minus) {
-        app.zoom_out(None);
-    } else if sc(ctx, cmd, Key::Num0) {
-        app.zoom_request = Some(ZoomRequest::Fit);
-    } else if sc(ctx, cmd, Key::Num1) {
-        app.zoom_request = Some(ZoomRequest::To(1.0));
-    } else if fullscreen_key(ctx) {
-        app.fullscreen = !app.fullscreen;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(app.fullscreen));
-    } else if sc(ctx, Modifiers::NONE, Key::F1) {
-        app.dialog = Some(Dialog::Shortcuts);
-    } else if sc(ctx, Modifiers::NONE, Key::Delete) || (cfg!(target_os = "macos") && sc(ctx, Modifiers::NONE, Key::Backspace)) {
-        // Mac keyboards label Backspace "delete" and usually have no forward-delete key.
-        app.delete_selection();
-    } else if sc(ctx, Modifiers::NONE, Key::Escape) {
-        if app.stroke.is_some() {
-            if let Some(s) = app.stroke.take() {
-                app.stroke_buffers = Some(s.stroke.into_buffers());
-            }
+    for a in take_actions(app, ctx) {
+        run(app, ctx, a);
+        if app.dialog.is_some() {
+            return;
+        }
+    }
+
+    // Esc always finishes or cancels what's in progress (not a configurable shortcut).
+    if sc(ctx, Modifiers::NONE, Key::Escape) {
+        if let Some(s) = app.stroke.take() {
+            app.stroke_buffers = Some(s.stroke.into_buffers());
             app.invalidate_all();
         } else if let Some(s) = app.shape.as_mut() {
             if s.kind == crate::shapes::ShapeKind::Polygon && !s.closed {
@@ -141,23 +171,6 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
             app.commit_shape();
         } else {
             app.deselect();
-        }
-    } else if sc(ctx, Modifiers::NONE, Key::OpenBracket) {
-        app.adjust_size(-1.0);
-    } else if sc(ctx, Modifiers::NONE, Key::CloseBracket) {
-        app.adjust_size(1.0);
-    }
-
-    // Clipboard arrives as events (Copy/Cut/Paste) on most platforms.
-    let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
-    for e in events {
-        match e {
-            egui::Event::Copy => app.copy(),
-            egui::Event::Cut => app.cut(),
-            egui::Event::Paste(_) => app.paste(),
-            // Sent instead of `Paste` when the clipboard holds a picture but no text.
-            egui::Event::PasteImage(img) => app.paste_color_image(&img),
-            _ => {}
         }
     }
 
@@ -181,51 +194,11 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
             }
         }
     }
-
-    // Single-letter tool keys (only without modifiers).
-    let letters = [
-        (Key::P, Tool::Pencil),
-        (Key::B, Tool::Brush),
-        (Key::T, Tool::Text),
-        (Key::E, Tool::Eraser),
-        (Key::I, Tool::Picker),
-        (Key::M, Tool::Magnifier),
-        (Key::S, Tool::Select),
-        (Key::F, Tool::Fill),
-    ];
-    for (k, t) in letters {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k)) {
-            app.set_tool(t);
-        }
-    }
 }
 
-/// Feed typing to the text box. Plain keys and text are consumed; Ctrl/Cmd chords other than
-/// the text-formatting ones are left for the global shortcuts (save, new, ...).
+/// Feed typing to the text box. Text and editing keys are consumed; keys with Ctrl/⌘ and
+/// function keys are left for the user's shortcuts (save, bold, undo, ...).
 fn text_keys(app: &mut PaintApp, ctx: &egui::Context) {
-    let cmd = Modifiers::COMMAND;
-    // Ctrl+Shift chords (redo, invert colours, ...) belong to the global handler; `sc` would
-    // also match them as the plain Ctrl chord, so the formatting keys skip them.
-    if !ctx.input(|i| i.modifiers.command && i.modifiers.shift) {
-        if sc(ctx, cmd, Key::B) {
-            app.settings.text.bold = !app.settings.text.bold;
-        }
-        if sc(ctx, cmd, Key::I) {
-            app.settings.text.italic = !app.settings.text.italic;
-        }
-        if sc(ctx, cmd, Key::U) {
-            app.settings.text.underline = !app.settings.text.underline;
-        }
-        if sc(ctx, cmd, Key::A) {
-            if let Some(t) = app.text.as_mut() {
-                t.select_all();
-            }
-        }
-        if sc(ctx, cmd, Key::Z) {
-            app.undo();
-            return;
-        }
-    }
     let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
     let mut consumed = false;
     for e in events {
@@ -300,9 +273,13 @@ fn text_keys(app: &mut PaintApp, ctx: &egui::Context) {
     ctx.input_mut(|i| {
         i.events.retain(|e| match e {
             egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) | egui::Event::PasteImage(_) => false,
-            // Command chords and the F1 / F11 / F12 keys still reach the global shortcuts.
-            egui::Event::Key { key, modifiers, .. } => modifiers.command || matches!(key, Key::F1 | Key::F11 | Key::F12),
+            // Command chords and function keys still reach the shortcuts.
+            egui::Event::Key { key, modifiers, .. } => modifiers.command || is_function_key(*key),
             _ => true,
         });
     });
+}
+
+fn is_function_key(k: Key) -> bool {
+    k.name().strip_prefix('F').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }

@@ -165,7 +165,13 @@ impl PaintApp {
         let ui_font = ["Inter", "Segoe UI", "Noto Sans", "Cantarell", "Ubuntu", "Helvetica Neue"]
             .iter()
             .find_map(|f| text_engine.family_bytes(f));
-        theme::install_fonts(&cc.egui_ctx, ui_font);
+        let symbols = ["Apple Symbols", "Lucida Grande", "DejaVu Sans", "Noto Sans Symbols 2", "Noto Sans Symbols"]
+            .iter()
+            .find_map(|f| text_engine.family_bytes(f));
+        theme::install_fonts(&cc.egui_ctx, ui_font, symbols);
+        // egui zooms the whole UI on Ctrl +/-/0 by default; keyboard shortcuts are the user's to
+        // choose, so none are built in.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let dark = match settings.theme {
             ThemePref::Dark => true,
             ThemePref::Light => false,
@@ -803,22 +809,8 @@ impl PaintApp {
         s.action = "Paste";
         self.invalidate(s.dest);
         self.selection = Some(s);
-        let hint = if cfg!(target_os = "macos") { "Drag the handles to resize (hold ⇧ to keep proportions). ⌘W resizes by numbers." } else { "Drag the handles to resize (hold Shift to keep proportions). Ctrl+W resizes by numbers." };
-        self.notify(hint);
-    }
-
-    /// Paste a picture that egui already read from the clipboard (`Event::PasteImage`).
-    pub fn paste_color_image(&mut self, img: &ColorImage) {
-        let (w, h) = (img.size[0] as u32, img.size[1] as u32);
-        if w == 0 || h == 0 || img.pixels.len() != (w as usize) * (h as usize) {
-            return;
-        }
-        let mut p = raster::new_pixmap(w, h);
-        for (d, s) in p.pixels_mut().iter_mut().zip(&img.pixels) {
-            let [r, g, b, a] = s.to_array(); // already premultiplied
-            *d = tiny_skia::PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a).unwrap();
-        }
-        self.paste_pixmap(p);
+        let shift = if cfg!(target_os = "macos") { "⇧" } else { "Shift" };
+        self.notify(format!("Drag the handles to resize (hold {shift} to keep proportions), or use Resize and skew to resize by numbers."));
     }
 
     pub fn select_all(&mut self) {
@@ -1453,10 +1445,14 @@ pub fn copy_name(p: &Path) -> String {
         .unwrap()
 }
 
-/// Turn ⌘/Ctrl+X/C/V (and dedicated Cut/Copy/Paste keys) into `Cut`/`Copy`/`Paste` events, as
-/// egui-winit would with `clipboard_shortcuts` on. `Paste` carries the clipboard's text for text
-/// fields; a picture paste reads the clipboard itself (`PaintApp::paste`), in every format.
-fn clipboard_keys_to_events(raw: &mut egui::RawInput) {
+/// While an ordinary text field (a layer name, a hex colour, ...) has focus, turn ⌘/Ctrl+X/C/V
+/// (and dedicated Cut/Copy/Paste keys) into the `Cut`/`Copy`/`Paste` events egui's text fields
+/// expect, as egui-winit would with `clipboard_shortcuts` on: standard text editing, not one of
+/// the app's shortcuts. Everywhere else those keys are free for the user's own shortcuts.
+fn clipboard_keys_to_events(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if !ctx.text_edit_focused() {
+        return;
+    }
     use egui::{Event, Key};
     let is_clip = |key: Key, m: &egui::Modifiers| {
         matches!(key, Key::Cut | Key::Copy | Key::Paste) || (m.command_only() && matches!(key, Key::X | Key::C | Key::V))
@@ -1661,7 +1657,7 @@ impl eframe::App for PaintApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.guarded(|app| {
             app.drive_script(ctx, raw);
-            clipboard_keys_to_events(raw);
+            clipboard_keys_to_events(ctx, raw);
         });
     }
 }

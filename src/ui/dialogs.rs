@@ -11,7 +11,8 @@ pub enum Dialog {
     Message { title: String, text: String },
     Unsaved { after: After },
     About,
-    Shortcuts,
+    /// Choose keyboard shortcuts (opened from Settings, or View → Keyboard shortcuts).
+    ShortcutEditor(ShortcutEditor),
     Properties(Props),
     Resize(ResizeState),
     RotateCustom { angle: f32 },
@@ -25,6 +26,16 @@ pub enum Dialog {
     /// Unsaved pictures left by windows that crashed.
     Recover(Vec<crate::recovery::Entry>),
     Settings,
+}
+
+pub struct ShortcutEditor {
+    /// Opened from Settings: going back returns there.
+    pub from_settings: bool,
+    /// Waiting for the keys of this command.
+    pub recording: Option<crate::keymap::Action>,
+    pub filter: String,
+    /// What the last change did ("⌘K now runs Save (it was Open).").
+    pub note: Option<String>,
 }
 
 pub struct SaveOptionsState {
@@ -125,6 +136,10 @@ impl Dialog {
         let stem = name.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         Dialog::SaveChoice(SaveChoice { as_copy: app.settings.save_edits_as_copy, stem, ext, dont_ask: false, after })
+    }
+
+    pub fn shortcut_editor(from_settings: bool) -> Dialog {
+        Dialog::ShortcutEditor(ShortcutEditor { from_settings, recording: None, filter: String::new(), note: None })
     }
 
     pub fn save_options(app: &PaintApp, job: crate::app::SaveJob, notes: Vec<String>, ask_quality: bool) -> Dialog {
@@ -284,24 +299,6 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 ui.add_space(10.0);
                 button_row(ui, |ui| {
                     if ui.add(egui::Button::new("OK").min_size(vec2(96.0, 30.0))).clicked() {
-                        keep = false;
-                    }
-                });
-            }
-            Dialog::Shortcuts => {
-                title(ui, "Keyboard shortcuts");
-                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    egui::Grid::new("shortcuts").striped(true).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
-                        for (k, d) in crate::ui::shortcuts::LIST {
-                            ui.label(egui::RichText::new(crate::ui::shortcut_label(k)).monospace());
-                            ui.label(*d);
-                            ui.end_row();
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-                button_row(ui, |ui| {
-                    if ui.add(egui::Button::new("Close").min_size(vec2(96.0, 30.0))).clicked() {
                         keep = false;
                     }
                 });
@@ -807,41 +804,59 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
             }
             Dialog::Settings => {
                 title(ui, "Settings");
-                ui.label(egui::RichText::new("Saving").strong());
-                ui.checkbox(&mut app.settings.save_edits_as_copy, "Save edits to opened pictures as a copy");
-                ui.label(egui::RichText::new("The original file stays unchanged; the copy goes next to it, e.g. “photo (edited).jpg”.").small().color(pal.text_dim));
-                ui.add_space(4.0);
-                ui.checkbox(&mut app.settings.ask_before_saving, "Ask before saving an opened picture");
-                ui.label(egui::RichText::new("Offers the choice between saving a copy and replacing the original.").small().color(pal.text_dim));
-                ui.add_space(4.0);
-                ui.checkbox(&mut app.settings.warn_before_lossy_save, "Warn before a format loses layers, transparency or colors");
-                ui.horizontal(|ui| {
-                    ui.label("JPEG quality");
-                    ui.add(egui::DragValue::new(&mut app.settings.jpeg_quality).range(1..=100).suffix(" %"));
-                });
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new("Drawing").strong());
-                if ui.checkbox(&mut app.settings.smooth_edges, "Smooth edges (anti-aliasing)").changed() {
-                    if let Some(s) = app.shape.as_mut() {
-                        s.params.smooth = app.settings.smooth_edges;
-                    }
-                    app.invalidate_all();
-                }
-                ui.label(egui::RichText::new("Brush, calligraphy, marker, shapes and text get soft edges. Off draws hard edges like classic Paint, so the fill bucket leaves no halo.").small().color(pal.text_dim));
-                ui.add_space(4.0);
-                ui.checkbox(&mut app.settings.classic_eraser, "Eraser paints color 2 on the picture");
-                ui.label(egui::RichText::new("Like classic Paint, on the bottom layer when the background is shown. Upper layers, and pictures with a transparent background, are erased to transparency.").small().color(pal.text_dim));
-                ui.add_space(4.0);
-                ui.checkbox(&mut app.settings.smooth_resize, "Smooth resizing and rotation");
-                ui.label(egui::RichText::new("Blends pixels when resizing, stretching, skewing or rotating by an angle. Off keeps pixel art and screenshots sharp.").small().color(pal.text_dim));
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new("Appearance").strong());
-                ui.horizontal(|ui| {
-                    for (label, pref) in [("Light", crate::settings::ThemePref::Light), ("Dark", crate::settings::ThemePref::Dark), ("Use system setting", crate::settings::ThemePref::System)] {
-                        if ui.radio(app.settings.theme == pref, label).clicked() {
-                            app.pending_theme = Some(pref);
+                let mut open_keys = false;
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.7).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Saving").strong());
+                    ui.checkbox(&mut app.settings.save_edits_as_copy, "Save edits to opened pictures as a copy");
+                    ui.label(egui::RichText::new("The original file stays unchanged; the copy goes next to it, e.g. “photo (edited).jpg”.").small().color(pal.text_dim));
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut app.settings.ask_before_saving, "Ask before saving an opened picture");
+                    ui.label(egui::RichText::new("Offers the choice between saving a copy and replacing the original.").small().color(pal.text_dim));
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut app.settings.warn_before_lossy_save, "Warn before a format loses layers, transparency or colors");
+                    ui.horizontal(|ui| {
+                        ui.label("JPEG quality");
+                        ui.add(egui::DragValue::new(&mut app.settings.jpeg_quality).range(1..=100).suffix(" %"));
+                    });
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Drawing").strong());
+                    if ui.checkbox(&mut app.settings.smooth_edges, "Smooth edges (anti-aliasing)").changed() {
+                        if let Some(s) = app.shape.as_mut() {
+                            s.params.smooth = app.settings.smooth_edges;
                         }
+                        app.invalidate_all();
                     }
+                    ui.label(egui::RichText::new("Brush, calligraphy, marker, shapes and text get soft edges. Off draws hard edges like classic Paint, so the fill bucket leaves no halo.").small().color(pal.text_dim));
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut app.settings.classic_eraser, "Eraser paints color 2 on the picture");
+                    ui.label(egui::RichText::new("Like classic Paint, on the bottom layer when the background is shown. Upper layers, and pictures with a transparent background, are erased to transparency.").small().color(pal.text_dim));
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut app.settings.smooth_resize, "Smooth resizing and rotation");
+                    ui.label(egui::RichText::new("Blends pixels when resizing, stretching, skewing or rotating by an angle. Off keeps pixel art and screenshots sharp.").small().color(pal.text_dim));
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Keyboard").strong());
+                    let on = crate::keymap::ACTIONS.iter().filter(|a| crate::keymap::active(&app.settings.shortcuts, a.0).is_some()).count();
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("{}  Keyboard shortcuts…", ic::KEYBOARD)).clicked() {
+                            open_keys = true;
+                        }
+                        let summary = match on {
+                            0 => "None set up".to_string(),
+                            1 => "1 shortcut on".to_string(),
+                            n => format!("{n} shortcuts on"),
+                        };
+                        ui.label(egui::RichText::new(summary).color(pal.text_dim));
+                    });
+                    ui.label(egui::RichText::new("Choose your own keys for any command. There are none until you set them.").small().color(pal.text_dim));
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Appearance").strong());
+                    ui.horizontal(|ui| {
+                        for (label, pref) in [("Light", crate::settings::ThemePref::Light), ("Dark", crate::settings::ThemePref::Dark), ("Use system setting", crate::settings::ThemePref::System)] {
+                            if ui.radio(app.settings.theme == pref, label).clicked() {
+                                app.pending_theme = Some(pref);
+                            }
+                        }
+                    });
                 });
                 ui.add_space(10.0);
                 button_row(ui, |ui| {
@@ -849,9 +864,16 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                         keep = false;
                     }
                 });
+                if open_keys {
+                    keep = false;
+                    app.dialog = Some(Dialog::shortcut_editor(true));
+                }
                 if !keep {
                     app.persist_settings();
                 }
+            }
+            Dialog::ShortcutEditor(ed) => {
+                shortcut_editor(ui, app, ed, &mut keep);
             }
             Dialog::RenameLayer { index, name } => {
                 title(ui, "Rename layer");
@@ -878,6 +900,157 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
     }
     if keep && app.dialog.is_none() {
         app.dialog = Some(dialog);
+    }
+}
+
+/// File → Settings → Keyboard shortcuts: every command, its keys (none to start with), and a
+/// switch for each.
+fn shortcut_editor(ui: &mut Ui, app: &mut PaintApp, ed: &mut ShortcutEditor, keep: &mut bool) {
+    use crate::keymap::{self, ACTIONS, Combo};
+    let pal = app.palette;
+    title(ui, "Keyboard shortcuts");
+    // While waiting for keys, the next key press (with its modifiers) is the shortcut; Esc cancels.
+    if let Some(a) = ed.recording {
+        let pressed = ui.input_mut(|i| {
+            let mut got = None;
+            i.events.retain(|e| match e {
+                egui::Event::Key { key, pressed: true, modifiers, .. } if got.is_none() => {
+                    got = Some((*key, *modifiers));
+                    false
+                }
+                egui::Event::Text(_) | egui::Event::Key { .. } => false,
+                _ => true,
+            });
+            got
+        });
+        if let Some((key, m)) = pressed {
+            ed.recording = None;
+            if key == egui::Key::Escape && m.is_none() {
+                ed.note = None;
+            } else {
+                let c = Combo::new(key, m);
+                let label = c.label();
+                ed.note = Some(match keymap::assign(&mut app.settings.shortcuts, a, c) {
+                    Some(old) => format!("{label} now runs {} (it was {old}).", a.label()),
+                    None => format!("{label} now runs {}.", a.label()),
+                });
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+    ui.label(
+        egui::RichText::new("No command has keys until you give it some. Click Set, then press the keys. Untick a shortcut to switch it off without forgetting its keys.")
+            .small()
+            .color(pal.text_dim),
+    );
+    ui.add_space(6.0);
+    ui.add(egui::TextEdit::singleline(&mut ed.filter).hint_text(format!("{}  Search commands", ic::MAGNIFYING_GLASS)).desired_width(f32::INFINITY));
+    ui.add_space(4.0);
+    let filter = ed.filter.trim().to_lowercase();
+    let mut set = None;
+    let mut clear = None;
+    egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() * 0.5).show(ui, |ui| {
+        let mut group = "";
+        for &(a, id, name, g) in ACTIONS {
+            if !filter.is_empty() && !name.to_lowercase().contains(&filter) && !g.to_lowercase().contains(&filter) {
+                continue;
+            }
+            if g != group {
+                group = g;
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(g).small().strong().color(pal.text_dim));
+            }
+            let binding = app.settings.shortcuts.get(id).cloned();
+            let combo = binding.as_ref().and_then(|b| b.combo.clone());
+            ui.horizontal(|ui| {
+                let mut on = binding.as_ref().is_some_and(|b| b.enabled && b.combo.is_some());
+                let r = ui.add_enabled(combo.is_some(), egui::Checkbox::without_text(&mut on)).on_hover_text("Switch this shortcut on or off");
+                if r.changed() {
+                    if let Some(b) = app.settings.shortcuts.get_mut(id) {
+                        b.enabled = on;
+                    }
+                }
+                ui.allocate_ui_with_layout(vec2(170.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(170.0);
+                    ui.add(egui::Label::new(name).truncate());
+                });
+                let keys = if ed.recording == Some(a) {
+                    egui::RichText::new("Press keys… (Esc cancels)").color(pal.accent)
+                } else if let Some(c) = &combo {
+                    let t = egui::RichText::new(c.label()).monospace();
+                    if on { t } else { t.color(pal.text_dim).strikethrough() }
+                } else {
+                    egui::RichText::new("—").color(pal.text_dim)
+                };
+                ui.allocate_ui_with_layout(vec2(150.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(150.0);
+                    ui.add(egui::Label::new(keys));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if combo.is_some() && ui.small_button("Clear").clicked() {
+                        clear = Some(id);
+                    }
+                    let set_label = if combo.is_some() { "Change" } else { "Set" };
+                    if ui.small_button(set_label).clicked() {
+                        set = Some(a);
+                    }
+                });
+            });
+        }
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new(egui::RichText::new("Mouse and keys that always work").small()).show(ui, |ui| {
+            egui::Grid::new("gestures").striped(true).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
+                for (k, d) in crate::ui::shortcuts::GESTURES {
+                    ui.label(egui::RichText::new(*k).monospace().small());
+                    ui.label(egui::RichText::new(*d).small());
+                    ui.end_row();
+                }
+            });
+        });
+    });
+    if let Some(a) = set {
+        ed.recording = Some(a);
+        ed.note = Some(format!("Press the keys for {}.", a.label()));
+    }
+    if let Some(id) = clear {
+        app.settings.shortcuts.remove(id);
+        ed.note = None;
+    }
+    ui.add_space(4.0);
+    if let Some(n) = &ed.note {
+        ui.label(egui::RichText::new(n.as_str()).small().color(pal.text_dim));
+    }
+    ui.add_space(8.0);
+    button_row(ui, |ui| {
+        let b = egui::Button::new(egui::RichText::new("Done").color(on_accent(&pal))).fill(pal.accent).min_size(vec2(90.0, 30.0));
+        if ui.add(b).clicked() {
+            *keep = false;
+        }
+        if ui.add_enabled(!app.settings.shortcuts.is_empty(), egui::Button::new("Clear all").min_size(vec2(90.0, 30.0))).clicked() {
+            app.settings.shortcuts.clear();
+            ed.recording = None;
+            ed.note = Some("All shortcuts cleared.".into());
+        }
+        if ui
+            .add(egui::Button::new("Use Paint's usual keys").min_size(vec2(90.0, 30.0)))
+            .on_hover_text("Fill in classic Paint's shortcuts (Ctrl+S, Ctrl+Z, …). You can change or switch off any of them.")
+            .clicked()
+        {
+            for (id, b) in keymap::paint_preset() {
+                if let Some(c) = b.combo {
+                    if let Some(&(a, ..)) = ACTIONS.iter().find(|x| x.1 == id) {
+                        keymap::assign(&mut app.settings.shortcuts, a, c);
+                    }
+                }
+            }
+            ed.note = Some("Paint's usual shortcuts are filled in.".into());
+        }
+    });
+    if !*keep {
+        app.persist_settings();
+        if ed.from_settings {
+            app.dialog = Some(Dialog::Settings);
+        }
     }
 }
 

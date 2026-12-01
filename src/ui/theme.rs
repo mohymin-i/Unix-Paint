@@ -107,7 +107,9 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
 }
 
 /// Fonts: a modern system UI font when available, plus the Phosphor icon fonts.
-pub fn install_fonts(ctx: &egui::Context, ui_font: Option<(Vec<u8>, u32)>) {
+/// `symbols`: a fallback font with the key symbols (⌘ ⇧ ⌥ ⌃ ← →) shown for shortcuts, which the
+/// UI font and egui's own fonts lack.
+pub fn install_fonts(ctx: &egui::Context, ui_font: Option<(Vec<u8>, u32)>, symbols: Option<(Vec<u8>, u32)>) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "phosphor".into(),
@@ -126,6 +128,13 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: Option<(Vec<u8>, u32)>) {
         data.index = index;
         fonts.font_data.insert("system-ui".into(), data.into());
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "system-ui".into());
+    }
+    if let Some((bytes, index)) = symbols {
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts.font_data.insert("symbols".into(), data.into());
+        fonts.families.entry(FontFamily::Proportional).or_default().push("symbols".into());
+        fonts.families.entry(FontFamily::Monospace).or_default().push("symbols".into());
     }
     fonts.families.entry(FontFamily::Proportional).or_default().push("phosphor".into());
     fonts.families.insert(FontFamily::Name("fill".into()), vec!["phosphor-fill".into(), "phosphor".into()]);

@@ -99,6 +99,8 @@ pub struct Settings {
     pub last_tool: Option<String>,
     /// Page setup, used when printing.
     pub page: PageSetup,
+    /// Keyboard shortcuts chosen by the user (none by default; see `keymap`).
+    pub shortcuts: crate::keymap::Keymap,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -184,6 +186,7 @@ impl Default for Settings {
             window: None,
             last_tool: None,
             page: PageSetup::default(),
+            shortcuts: crate::keymap::Keymap::new(),
         }
     }
 }

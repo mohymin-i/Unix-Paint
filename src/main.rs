@@ -7,6 +7,7 @@ mod doc;
 mod history;
 mod icons;
 mod io;
+mod keymap;
 #[cfg(target_os = "macos")]
 mod macos;
 mod platform;
