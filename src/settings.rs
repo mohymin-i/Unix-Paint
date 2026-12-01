@@ -6,7 +6,7 @@ use crate::color::Rgba;
 use crate::shapes::ShapeKind;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemePref {
@@ -75,6 +75,22 @@ pub struct Settings {
     pub save_edits_as_copy: bool,
     /// Ask (copy or replace?) the first time an opened picture is saved.
     pub ask_before_saving: bool,
+    /// Files this app wrote, with their modification time then. Reopening one that hasn't changed
+    /// since saves in place again instead of offering to keep "the original".
+    pub saved_files: Vec<SavedFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedFile {
+    pub path: PathBuf,
+    /// Modification time in milliseconds since the Unix epoch.
+    pub modified_ms: u64,
+}
+
+/// A file's modification time in milliseconds since the Unix epoch.
+pub fn modified_ms(p: &Path) -> Option<u64> {
+    let t = std::fs::metadata(p).ok()?.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -112,9 +128,12 @@ impl Default for Settings {
             units: Units::Pixels,
             save_edits_as_copy: true,
             ask_before_saving: true,
+            saved_files: Vec::new(),
         }
     }
 }
+
+const MAX_SAVED_FILES: usize = 100;
 
 fn key(k: BrushKind) -> String {
     format!("{k:?}")
@@ -126,12 +145,33 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let mut s: Settings = Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut s = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Self::parse(&t)).unwrap_or_default();
         s.sanitize();
         s
+    }
+
+    /// Read settings JSON, keeping every field that parses: one bad or outdated value only
+    /// resets that value, not the whole file.
+    pub fn parse(text: &str) -> Self {
+        let Ok(serde_json::Value::Object(loaded)) = serde_json::from_str::<serde_json::Value>(text) else {
+            return Settings::default();
+        };
+        if let Ok(s) = serde_json::from_value(serde_json::Value::Object(loaded.clone())) {
+            return s;
+        }
+        let Ok(serde_json::Value::Object(mut merged)) = serde_json::to_value(Settings::default()) else {
+            return Settings::default();
+        };
+        for (k, v) in loaded {
+            let previous = merged.insert(k.clone(), v);
+            if serde_json::from_value::<Settings>(serde_json::Value::Object(merged.clone())).is_err() {
+                match previous {
+                    Some(p) => merged.insert(k, p),
+                    None => merged.remove(&k),
+                };
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_default()
     }
 
     /// Bring hand-edited or stale values back into range so they can't break the app.
@@ -146,6 +186,7 @@ impl Settings {
         self.secondary.a = 255;
         self.custom_colors.truncate(10);
         self.recent.truncate(10);
+        self.saved_files.truncate(MAX_SAVED_FILES);
     }
 
     pub fn save(&self) {
@@ -155,7 +196,8 @@ impl Settings {
             }
             if let Ok(s) = serde_json::to_string_pretty(self) {
                 // Write-then-rename so a crash mid-write can't leave a truncated file.
-                let tmp = p.with_extension("json.tmp");
+                // The pid keeps two running instances from writing the same temporary file.
+                let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
                 if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, &p).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
@@ -187,9 +229,55 @@ impl Settings {
         self.recent.truncate(10);
     }
 
+    /// Remember that this app just wrote `p`.
+    pub fn note_saved(&mut self, p: &Path) {
+        self.saved_files.retain(|f| f.path != p);
+        if let Some(modified_ms) = modified_ms(p) {
+            self.saved_files.insert(0, SavedFile { path: p.to_path_buf(), modified_ms });
+            self.saved_files.truncate(MAX_SAVED_FILES);
+        }
+    }
+
+    /// Whether `p` is a file this app wrote and nobody has changed since.
+    pub fn saved_by_us(&self, p: &Path) -> bool {
+        let Some(m) = modified_ms(p) else { return false };
+        self.saved_files.iter().any(|f| f.path == p && f.modified_ms == m)
+    }
+
     pub fn add_custom_color(&mut self, c: Rgba) {
         self.custom_colors.retain(|x| *x != c);
         self.custom_colors.insert(0, c);
         self.custom_colors.truncate(10);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_bad_field_keeps_the_rest() {
+        let s = Settings::parse(r#"{"new_width": 640, "theme": "NoSuchTheme", "show_grid": true}"#);
+        assert_eq!(s.new_width, 640);
+        assert!(s.show_grid);
+        assert_eq!(s.theme, Settings::default().theme);
+        assert_eq!(Settings::parse("not json").new_width, Settings::default().new_width);
+    }
+
+    #[test]
+    fn remembers_files_it_saved_until_they_change() {
+        let dir = std::env::temp_dir().join(format!("unix-paint-saved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("mine.png");
+        std::fs::write(&p, b"x").unwrap();
+        let mut s = Settings::default();
+        assert!(!s.saved_by_us(&p));
+        s.note_saved(&p);
+        assert!(s.saved_by_us(&p));
+        // Someone else rewrites it later: no longer ours.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(later).unwrap();
+        assert!(!s.saved_by_us(&p));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

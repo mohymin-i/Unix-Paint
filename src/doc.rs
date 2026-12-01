@@ -65,7 +65,8 @@ pub struct Document {
     /// Whether this session has written the file at `path`. False for a picture just opened, so
     /// the first save can offer to keep the original and save a copy instead.
     pub saved_here: bool,
-    layer_counter: u32,
+    /// Number used for the last "Layer N" name.
+    pub layer_counter: u32,
 }
 
 /// Something drawn on top of (or erased from) the active layer before it is committed.

@@ -50,8 +50,10 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
     if app.dialog.is_some() {
         return;
     }
-    // Leave keys alone while an egui text field (font size box, etc.) has focus.
-    if ctx.memory(|m| m.focused().is_some()) {
+    // Leave keys alone while an egui text field (font size box, a number being typed into a
+    // DragValue, ...) has focus. Other focused widgets (a button reached with Tab) must not
+    // switch every shortcut off.
+    if ctx.text_edit_focused() {
         return;
     }
     let cmd = Modifiers::COMMAND;

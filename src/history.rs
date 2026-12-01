@@ -16,6 +16,8 @@ enum Change {
 }
 
 struct Step {
+    /// Unique per step, so the saved state can be recognised after undo/redo.
+    id: u64,
     label: String,
     change: Change,
 }
@@ -29,13 +31,17 @@ impl Step {
     }
 }
 
-#[derive(Default)]
 pub struct History {
     undo: Vec<Step>,
     redo: Vec<Step>,
-    /// Incremented on every change; compared with `saved_at` to know if the doc is dirty.
+    /// Incremented on every change (caches such as thumbnails compare against it).
     pub generation: u64,
-    saved_at: u64,
+    /// The step on top of the undo stack when the document was last saved (`Some(None)`: the
+    /// stack was empty). `None` once that state can no longer be reached by undo or redo.
+    saved: Option<Option<u64>>,
+    next_id: u64,
+    /// Label of the last `doc_edit_merging` step, while it may still absorb the next one.
+    merge_label: Option<String>,
     /// Pending "before" captured by `begin_patch`.
     pending: Option<(usize, Arc<Pixmap>)>,
     pending_doc: Option<Box<DocState>>,
@@ -43,27 +49,41 @@ pub struct History {
     pending_sel: Option<(usize, Arc<Pixmap>)>,
 }
 
+impl Default for History {
+    fn default() -> Self {
+        History {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            generation: 0,
+            saved: Some(None),
+            next_id: 1,
+            merge_label: None,
+            pending: None,
+            pending_doc: None,
+            pending_sel: None,
+        }
+    }
+}
+
 impl History {
     pub fn clear(&mut self) {
-        self.undo.clear();
-        self.redo.clear();
-        self.pending = None;
-        self.pending_doc = None;
-        self.pending_sel = None;
-        self.generation += 1;
-        self.saved_at = self.generation;
+        let generation = self.generation + 1;
+        *self = History { generation, ..History::default() };
     }
 
+    fn top(&self) -> Option<u64> {
+        self.undo.last().map(|s| s.id)
+    }
+
+    /// Whether the document differs from what was last saved (or opened). Undoing back to the
+    /// saved state makes it clean again.
     pub fn is_dirty(&self) -> bool {
-        self.generation != self.saved_at
+        self.saved != Some(self.top())
     }
 
     pub fn mark_saved(&mut self) {
-        self.saved_at = self.generation;
-    }
-
-    pub fn mark_dirty(&mut self) {
-        self.generation += 1;
+        self.saved = Some(self.top());
+        self.merge_label = None;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -99,7 +119,7 @@ impl History {
         let Some(rect) = changed_bounds(&full_before, &doc.layers[layer].pixels, rect) else { return };
         let before = raster::copy_rect(&full_before, rect);
         let after = raster::copy_rect(&doc.layers[layer].pixels, rect);
-        self.push(Step { label: label.into(), change: Change::Patch { layer, x: rect.x, y: rect.y, before, after } });
+        self.push(Step { id: 0, label: label.into(), change: Change::Patch { layer, x: rect.x, y: rect.y, before, after } }, doc);
     }
 
     pub fn begin_selection(&mut self, doc: &Document) {
@@ -123,7 +143,7 @@ impl History {
 
     pub fn end_doc(&mut self, doc: &Document, label: &str) {
         if let Some(before) = self.pending_doc.take() {
-            self.push(Step { label: label.into(), change: Change::Doc { before, after: Box::new(doc.snapshot()) } });
+            self.push(Step { id: 0, label: label.into(), change: Change::Doc { before, after: Box::new(doc.snapshot()) } }, doc);
         }
     }
 
@@ -134,17 +154,75 @@ impl History {
         self.end_doc(doc, label);
     }
 
-    fn push(&mut self, s: Step) {
+    /// Like `doc_edit`, but a run of calls with the same label and nothing in between (dragging
+    /// through a colour picker) becomes a single undo step.
+    pub fn doc_edit_merging(&mut self, doc: &mut Document, label: &str, f: impl FnOnce(&mut Document)) {
+        let top_is_mergeable = self.merge_label.as_deref() == Some(label)
+            && self.saved != Some(self.top())
+            && matches!(self.undo.last(), Some(Step { change: Change::Doc { .. }, label: l, .. }) if l == label);
+        if top_is_mergeable {
+            f(doc);
+            if let Some(Step { change: Change::Doc { after, .. }, .. }) = self.undo.last_mut() {
+                **after = doc.snapshot();
+            }
+            self.generation += 1;
+        } else {
+            self.doc_edit(doc, label, f);
+            self.merge_label = Some(label.to_string());
+        }
+    }
+
+    fn push(&mut self, mut s: Step, doc: &Document) {
+        // The saved state is lost for good if it was only reachable by redo.
+        if let Some(Some(id)) = self.saved {
+            if self.redo.iter().any(|r| r.id == id) {
+                self.saved = None;
+            }
+        }
         self.redo.clear();
+        s.id = self.next_id;
+        self.next_id += 1;
         self.undo.push(s);
         self.generation += 1;
+        self.merge_label = None;
         while self.undo.len() > MAX_STEPS {
-            self.undo.remove(0);
+            self.drop_oldest();
         }
-        let mut total: usize = self.undo.iter().map(Step::bytes).sum();
-        while self.undo.len() > 1 && total > MAX_BYTES {
-            total -= self.undo.remove(0).bytes();
+        while self.undo.len() > 1 && self.retained_bytes(doc) > MAX_BYTES {
+            self.drop_oldest();
         }
+    }
+
+    /// Forget the oldest step. The state before it can no longer be reached by undoing.
+    fn drop_oldest(&mut self) {
+        let s = self.undo.remove(0);
+        match self.saved {
+            Some(None) => self.saved = None,
+            Some(Some(id)) if id == s.id => self.saved = Some(None),
+            _ => {}
+        }
+    }
+
+    /// Memory the undo stack keeps alive beyond the live document. Snapshot layers are counted
+    /// once however many snapshots share them, and not at all while the document still uses them.
+    fn retained_bytes(&self, doc: &Document) -> usize {
+        let mut seen: Vec<*const Pixmap> = doc.layers.iter().map(|l| Arc::as_ptr(&l.pixels)).collect();
+        let mut total = 0;
+        for s in &self.undo {
+            match &s.change {
+                Change::Patch { .. } => total += s.bytes(),
+                Change::Doc { before, after } => {
+                    for l in before.layers.iter().chain(after.layers.iter()) {
+                        let ptr = Arc::as_ptr(&l.pixels);
+                        if !seen.contains(&ptr) {
+                            seen.push(ptr);
+                            total += l.pixels.data().len();
+                        }
+                    }
+                }
+            }
+        }
+        total
     }
 
     pub fn undo(&mut self, doc: &mut Document) -> Option<String> {
@@ -153,6 +231,7 @@ impl History {
         let label = s.label.clone();
         self.redo.push(s);
         self.generation += 1;
+        self.merge_label = None;
         Some(label)
     }
 
@@ -162,6 +241,7 @@ impl History {
         let label = s.label.clone();
         self.undo.push(s);
         self.generation += 1;
+        self.merge_label = None;
         Some(label)
     }
 }
@@ -259,6 +339,76 @@ mod tests {
         h.begin_patch(&d);
         h.end_patch(&d, "Nothing", d.bounds());
         assert_eq!(h.undo.len(), 1);
+    }
+
+    #[test]
+    fn undoing_back_to_the_save_point_is_clean() {
+        let mut d = Document::new(4, 4);
+        let mut h = History::default();
+        assert!(!h.is_dirty());
+        h.begin_patch(&d);
+        d.active_pixels_mut().pixels_mut()[0] = Rgba::BLACK.premul();
+        h.end_patch(&d, "Pencil", Rect::new(0, 0, 1, 1));
+        assert!(h.is_dirty());
+        h.undo(&mut d);
+        assert!(!h.is_dirty());
+        h.redo(&mut d);
+        h.mark_saved();
+        h.undo(&mut d);
+        assert!(h.is_dirty());
+        h.redo(&mut d);
+        assert!(!h.is_dirty());
+        // Undo, then a new edit: the saved state is gone from the redo stack for good.
+        h.undo(&mut d);
+        h.doc_edit(&mut d, "Hide", |d| d.layers[0].visible = false);
+        h.undo(&mut d);
+        assert!(h.is_dirty());
+    }
+
+    #[test]
+    fn dropping_the_oldest_step_forgets_the_opened_state() {
+        let mut d = Document::new(2, 2);
+        let mut h = History::default();
+        for i in 0..MAX_STEPS + 1 {
+            h.begin_patch(&d);
+            d.active_pixels_mut().pixels_mut()[0] = Rgba::rgb(i as u8 + 1, 0, 0).premul();
+            h.end_patch(&d, "x", Rect::new(0, 0, 1, 1));
+        }
+        while h.undo(&mut d).is_some() {}
+        // The picture as opened can't be reached any more, so it must not claim to be saved.
+        assert!(h.is_dirty());
+    }
+
+    #[test]
+    fn merging_edits_make_one_step() {
+        let mut d = Document::new(2, 2);
+        let mut h = History::default();
+        for g in [10, 20, 30] {
+            h.doc_edit_merging(&mut d, "Change background color", |d| d.background = Rgba::rgb(g, 0, 0));
+        }
+        assert_eq!(h.undo.len(), 1);
+        h.undo(&mut d);
+        assert_eq!(d.background, Rgba::WHITE);
+        h.redo(&mut d);
+        assert_eq!(d.background, Rgba::rgb(30, 0, 0));
+        // Anything in between starts a new step.
+        h.doc_edit(&mut d, "Hide", |d| d.layers[0].visible = false);
+        h.doc_edit_merging(&mut d, "Change background color", |d| d.background = Rgba::BLACK);
+        assert_eq!(h.undo.len(), 3);
+    }
+
+    #[test]
+    fn shared_layers_are_counted_once() {
+        let mut d = Document::new(64, 64);
+        d.layers.push(crate::doc::Layer::new("2", 64, 64));
+        let mut h = History::default();
+        for _ in 0..4 {
+            h.doc_edit(&mut d, "Toggle", |d| d.layers[1].visible = !d.layers[1].visible);
+        }
+        // Every snapshot shares both layers with the live document: nothing extra is retained.
+        assert_eq!(h.retained_bytes(&d), 0);
+        h.doc_edit(&mut d, "Clear", |d| d.layers[0].pixels_mut().fill(tiny_skia::Color::BLACK));
+        assert_eq!(h.retained_bytes(&d), 64 * 64 * 4);
     }
 
     #[test]

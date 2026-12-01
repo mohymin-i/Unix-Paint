@@ -315,7 +315,7 @@ impl PaintApp {
                 if let Some(r) = s.commit(&mut self.doc, key) {
                     self.invalidate(r);
                 }
-                self.history.end_selection(&self.doc, "Move selection");
+                self.history.end_selection(&self.doc, s.action);
             }
         }
     }
@@ -403,8 +403,10 @@ impl PaintApp {
 
     pub fn open_path(&mut self, p: &Path) {
         match io::load(p) {
-            Ok(doc) => {
+            Ok(mut doc) => {
                 self.reset_interaction();
+                // A file this app saved earlier (and nobody changed since) saves in place again.
+                doc.saved_here = self.settings.saved_by_us(p);
                 self.doc = doc;
                 self.history.clear();
                 self.settings.add_recent(p.to_path_buf());
@@ -506,6 +508,7 @@ impl PaintApp {
                 self.doc.file_size = std::fs::metadata(path).ok().map(|m| m.len());
                 self.history.mark_saved();
                 self.settings.add_recent(path.to_path_buf());
+                self.settings.note_saved(path);
                 self.persist_settings();
                 true
             }
@@ -598,6 +601,14 @@ impl PaintApp {
     }
 
     pub fn cut(&mut self) {
+        if let Some(t) = self.text.as_mut() {
+            if let Some(s) = t.selected_text() {
+                let _ = io::clipboard_set_text(s);
+                t.backspace(); // removes the selected range
+                self.invalidate_all();
+            }
+            return;
+        }
         if self.selection.is_none() {
             return;
         }
@@ -652,7 +663,8 @@ impl PaintApp {
         let x = vx.clamp(0, self.doc.width.saturating_sub(p.width()) as i32);
         let y = vy.clamp(0, self.doc.height.saturating_sub(p.height()) as i32);
         self.history.begin_selection(&self.doc);
-        let s = Selection::floating(p, x, y);
+        let mut s = Selection::floating(p, x, y);
+        s.action = "Paste";
         self.invalidate(s.dest);
         self.selection = Some(s);
         let hint = if cfg!(target_os = "macos") { "Drag the handles to resize (hold ⇧ to keep proportions). ⌘W resizes by numbers." } else { "Drag the handles to resize (hold Shift to keep proportions). Ctrl+W resizes by numbers." };
@@ -695,7 +707,7 @@ impl PaintApp {
         if s.is_lifted() {
             let key = self.transparent_key();
             s.commit(&mut self.doc, key);
-            self.history.end_selection(&self.doc, "Move selection");
+            self.history.end_selection(&self.doc, s.action);
         }
         self.selection = s.inverted(self.doc.width, self.doc.height);
         self.invalidate_all();
@@ -709,7 +721,7 @@ impl PaintApp {
         if s.is_lifted() {
             let key = self.transparent_key();
             s.commit(&mut self.doc, key);
-            self.history.end_selection(&self.doc, "Move selection");
+            self.history.end_selection(&self.doc, s.action);
         }
         let r = s.dest.clamp_to(self.doc.width, self.doc.height);
         if r.is_empty() {
@@ -732,13 +744,14 @@ impl PaintApp {
     }
 
     /// Apply a pixel transform to the selection if there is one, otherwise the whole image.
-    fn image_op(&mut self, label: &str, f: impl Fn(&tiny_skia::Pixmap) -> tiny_skia::Pixmap) {
+    fn image_op(&mut self, label: &'static str, f: impl Fn(&tiny_skia::Pixmap) -> tiny_skia::Pixmap) {
         self.commit_shape();
         self.commit_text();
         if self.selection.is_some() {
             self.lift_selection();
             if let Some(s) = self.selection.as_mut() {
                 let before = s.dest;
+                s.action = label;
                 s.map_content(&f);
                 let after = s.dest;
                 self.invalidate(before.union(&after).inflate(2));
@@ -795,6 +808,7 @@ impl PaintApp {
             self.lift_selection();
             if let Some(s) = self.selection.as_mut() {
                 let before = s.dest;
+                s.action = if skew_h != 0.0 || skew_v != 0.0 { "Skew" } else { "Resize" };
                 s.map_content(|p| {
                     let r = raster::resize(p, w, h);
                     if skew_h != 0.0 || skew_v != 0.0 { raster::skew(&r, skew_h, skew_v) } else { r }
@@ -1048,7 +1062,11 @@ impl PaintApp {
                 mipmap_mode: None,
             };
             let image = |doc: &Document, r: Rect| {
-                let px = doc.composite(r, &ovs);
+                let mut px = doc.composite(r, &ovs);
+                // Black-and-white mode shows what saving will write.
+                if doc.monochrome {
+                    raster::to_monochrome(&mut px);
+                }
                 ColorImage::from_rgba_premultiplied([r.w as usize, r.h as usize], px.data())
             };
             if self.tiles.is_empty() {
@@ -1210,6 +1228,9 @@ impl eframe::App for PaintApp {
             if crate::macos::take_quit_request() && !self.allow_close && !matches!(self.dialog, Some(Dialog::Unsaved { .. })) {
                 self.dialog = None;
                 self.request(After::Exit);
+                // A minimised window would hide the prompt, and Quit would seem to do nothing.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             // Paint holds one picture at a time, so only the first of several files opens. Files
             // that arrive while a dialog is up wait in the queue until it closes.

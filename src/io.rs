@@ -210,6 +210,12 @@ struct ProjectHeader {
     background_visible: bool,
     active: usize,
     layers: Vec<LayerHeader>,
+    // Added after version 1 shipped: optional, so older projects still open.
+    #[serde(default)]
+    monochrome: bool,
+    /// Number used for the last "Layer N" name, so new layers don't repeat a name.
+    #[serde(default)]
+    layer_counter: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -227,6 +233,8 @@ pub fn save_project(doc: &Document, path: &Path) -> Result<()> {
         background_visible: doc.background_visible,
         active: doc.active,
         layers: doc.layers.iter().map(|l| LayerHeader { name: l.name.clone(), visible: l.visible }).collect(),
+        monochrome: doc.monochrome,
+        layer_counter: Some(doc.layer_counter),
     };
     let json = serde_json::to_vec(&header)?;
     let mut out = Vec::new();
@@ -286,6 +294,10 @@ pub fn load_project(path: &Path) -> Result<Document> {
     doc.background = header.background;
     doc.background_visible = header.background_visible;
     doc.dpi = if header.dpi.is_finite() { header.dpi.clamp(1.0, 9600.0) } else { 96.0 };
+    doc.monochrome = header.monochrome;
+    // Older projects didn't store the counter: continue after the highest "Layer N" name.
+    let highest = doc.layers.iter().filter_map(|l| l.name.strip_prefix("Layer ")?.parse::<u32>().ok()).max().unwrap_or(0);
+    doc.layer_counter = header.layer_counter.unwrap_or(0).max(highest).max(doc.layers.len() as u32);
     Ok(doc)
 }
 
@@ -451,14 +463,35 @@ mod tests {
         d.layers.push(Layer::new("Top", 16, 8));
         d.layers[1].visible = false;
         d.background = Rgba::rgb(9, 9, 9);
+        d.monochrome = true;
+        d.layer_counter = 7;
         let p = tmpdir().join("a.paint");
         save(&d, &p, Format::Project).unwrap();
-        let e = load(&p).unwrap();
+        let mut e = load(&p).unwrap();
         assert_eq!(e.layers.len(), 2);
         assert_eq!(e.layers[1].name, "Top");
         assert!(!e.layers[1].visible);
         assert_eq!(e.background, Rgba::rgb(9, 9, 9));
         assert_eq!(raster::get_pixel(&e.layers[0].pixels, 3, 0), Some(Rgba::rgb(1, 2, 3)));
+        assert!(e.monochrome);
+        assert_eq!(e.next_layer_name(), "Layer 8");
+    }
+
+    #[test]
+    fn version_1_projects_without_new_fields_still_open() {
+        let p = tmpdir().join("old.paint");
+        let header = r#"{"width":2,"height":2,"dpi":96.0,"background":{"r":255,"g":255,"b":255,"a":255},"background_visible":true,"active":0,"layers":[{"name":"Layer 3","visible":true}]}"#;
+        let png = raster::new_pixmap(2, 2).encode_png().unwrap();
+        let mut data = MAGIC.to_vec();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        data.extend_from_slice(header.as_bytes());
+        data.extend_from_slice(&(png.len() as u64).to_le_bytes());
+        data.extend_from_slice(&png);
+        std::fs::write(&p, &data).unwrap();
+        let mut d = load(&p).unwrap();
+        assert!(!d.monochrome);
+        assert_eq!(d.next_layer_name(), "Layer 4");
     }
 
     #[test]

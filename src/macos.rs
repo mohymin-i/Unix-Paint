@@ -52,7 +52,9 @@ extern "C-unwind" fn open_urls(_this: &AnyObject, _sel: Sel, _app: &AnyObject, u
 extern "C-unwind" fn should_terminate(_this: &AnyObject, _sel: Sel, _app: &AnyObject) -> usize {
     log::debug!("applicationShouldTerminate: unsaved={}", UNSAVED.load(Ordering::SeqCst));
     if UNSAVED.load(Ordering::SeqCst) {
-        // Let the app ask "Save changes?" and close itself afterwards.
+        // Let the app ask "Save changes?" and close itself afterwards. (NSTerminateLater would
+        // let a logout wait for the answer, but AppKit then spins a nested run loop inside
+        // winit's event handling, which winit doesn't support; cancelling is the safe choice.)
         QUIT.store(true, Ordering::SeqCst);
         wake();
         NS_TERMINATE_CANCEL

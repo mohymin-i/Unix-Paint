@@ -91,24 +91,43 @@ pub fn set_wallpaper(p: &Pixmap, mode: WallpaperMode) -> Result<()> {
             WallpaperMode::Center => "1",
         };
         let out = Command::new("xfconf-query").args(["-c", "xfce4-desktop", "-l"]).output()?;
-        for prop in String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.ends_with("last-image")) {
+        let props: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.ends_with("last-image")).map(String::from).collect();
+        if props.is_empty() {
+            bail!("XFCE has no desktop background to change yet. Pick one once in Desktop Settings, then try again.");
+        }
+        for prop in &props {
             run("xfconf-query", &["-c", "xfce4-desktop", "-p", prop, "-s", &path_s])?;
             let sp = prop.replace("last-image", "image-style");
             let _ = run("xfconf-query", &["-c", "xfce4-desktop", "-p", &sp, "-s", style]);
         }
         return Ok(());
     }
+    let opt = match mode {
+        WallpaperMode::Fill => "zoom",
+        WallpaperMode::Tile => "wallpaper",
+        WallpaperMode::Center => "centered",
+    };
+    // Each GNOME-derived desktop reads its own settings schema; writing GNOME's elsewhere
+    // "succeeds" without changing anything, so only the matching one is used.
     if have("gsettings") {
-        let uri = format!("file://{path_s}");
-        let opt = match mode {
-            WallpaperMode::Fill => "zoom",
-            WallpaperMode::Tile => "wallpaper",
-            WallpaperMode::Center => "centered",
-        };
-        run("gsettings", &["set", "org.gnome.desktop.background", "picture-uri", &uri])?;
-        let _ = run("gsettings", &["set", "org.gnome.desktop.background", "picture-uri-dark", &uri]);
-        let _ = run("gsettings", &["set", "org.gnome.desktop.background", "picture-options", opt]);
-        return Ok(());
+        if desktop.contains("cinnamon") {
+            let uri = file_uri(&path);
+            run("gsettings", &["set", "org.cinnamon.desktop.background", "picture-uri", &uri])?;
+            let _ = run("gsettings", &["set", "org.cinnamon.desktop.background", "picture-options", opt]);
+            return Ok(());
+        }
+        if desktop.contains("mate") {
+            run("gsettings", &["set", "org.mate.background", "picture-filename", &path_s])?;
+            let _ = run("gsettings", &["set", "org.mate.background", "picture-options", opt]);
+            return Ok(());
+        }
+        if ["gnome", "unity", "budgie", "pantheon", "cosmic"].iter().any(|d| desktop.contains(d)) {
+            let uri = file_uri(&path);
+            run("gsettings", &["set", "org.gnome.desktop.background", "picture-uri", &uri])?;
+            let _ = run("gsettings", &["set", "org.gnome.desktop.background", "picture-uri-dark", &uri]);
+            let _ = run("gsettings", &["set", "org.gnome.desktop.background", "picture-options", opt]);
+            return Ok(());
+        }
     }
     if have("feh") {
         let flag = match mode {
@@ -118,7 +137,23 @@ pub fn set_wallpaper(p: &Pixmap, mode: WallpaperMode) -> Result<()> {
         };
         return run("feh", &[flag, &path_s]);
     }
-    bail!("No supported desktop environment was found (GNOME, KDE Plasma, XFCE, feh or macOS).")
+    let name = if desktop.is_empty() { "this desktop".to_string() } else { format!("this desktop ({desktop})") };
+    bail!("Paint can't set the background on {name}. Supported: GNOME, KDE Plasma, Cinnamon, MATE, XFCE, Budgie, or any desktop with feh. The picture was saved as {path_s}.")
+}
+
+/// `file://` URI for a path, percent-encoding everything but unreserved characters and '/'.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn file_uri(p: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &b in p.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
 }
 
 /// The picture tiled from the top-left, or centred on black, on a `w` x `h` canvas.
@@ -276,6 +311,11 @@ pub fn print(p: &Pixmap, title: &str, dpi: f32, o: &PrintOptions) -> Result<()> 
 mod tests {
     use super::*;
     use crate::color::Rgba;
+
+    #[test]
+    fn file_uris_are_percent_encoded() {
+        assert_eq!(file_uri(std::path::Path::new("/home/a b/ü#1.png")), "file:///home/a%20b/%C3%BC%231.png");
+    }
 
     #[test]
     fn wallpaper_tiles_and_centres_at_screen_size() {

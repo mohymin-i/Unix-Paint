@@ -3,7 +3,15 @@
 use crate::color::Rgba;
 use crate::doc::{Document, Overlay};
 use crate::raster::{self, Rect};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, PixmapPaint, Transform};
+
+/// Versions come from one counter shared by every selection, so a new selection never reuses a
+/// number an earlier one had (the floating-selection texture is cached by version alone).
+fn next_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 pub struct Selection {
     /// Region of the canvas the selection was taken from (pixel aligned).
@@ -23,12 +31,15 @@ pub struct Selection {
     /// The floating pixels as first lifted or pasted, so repeated resizing always resamples from
     /// full quality instead of compounding losses.
     original: Option<Pixmap>,
+    /// Undo label for committing this floating content: "Move selection" unless it was pasted
+    /// or transformed (rotated, flipped, resized, ...), which then names the step instead.
+    pub action: &'static str,
 }
 
 impl Selection {
     pub fn rect(r: Rect) -> Self {
         let outline = vec![vec![(0.0, 0.0), (r.w as f32, 0.0), (r.w as f32, r.h as f32), (0.0, r.h as f32)]];
-        Selection { src: r, dest: r, mask: None, outline, content: None, keyed: None, version: 0, original: None }
+        Selection { src: r, dest: r, mask: None, outline, content: None, keyed: None, version: next_version(), original: None, action: "Move selection" }
     }
 
     /// Free-form selection from a lasso polygon in document coordinates.
@@ -58,7 +69,7 @@ impl Selection {
         let path = pb.finish()?;
         let mut mask = Mask::new(r.w as u32, r.h as u32)?;
         mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
-        Some(Selection { src: r, dest: r, mask: Some(mask), outline: vec![local], content: None, keyed: None, version: 0, original: None })
+        Some(Selection { src: r, dest: r, mask: Some(mask), outline: vec![local], content: None, keyed: None, version: next_version(), original: None, action: "Move selection" })
     }
 
     pub fn is_lifted(&self) -> bool {
@@ -100,7 +111,7 @@ impl Selection {
         for poly in &self.outline {
             outline.push(poly.iter().map(|&(x, y)| (self.dest.x as f32 + x * sx, self.dest.y as f32 + y * sy)).collect());
         }
-        Some(Selection { src: full, dest: full, mask: Some(mask), outline, content: None, keyed: None, version: 0, original: None })
+        Some(Selection { src: full, dest: full, mask: Some(mask), outline, content: None, keyed: None, version: next_version(), original: None, action: "Move selection" })
     }
 
     /// Copy the selected pixels of `p` (masked), without modifying it.
@@ -121,7 +132,7 @@ impl Selection {
         let content = self.extract(layer);
         clear_region(layer, self.src, self.mask.as_ref());
         self.content = Some(content);
-        self.version += 1;
+        self.version = next_version();
     }
 
     /// Floating content provided from outside (paste, import).
@@ -145,7 +156,7 @@ impl Selection {
                 let mut p = content.clone();
                 raster::key_out(&mut p, key);
                 self.keyed = Some((key, p));
-                self.version += 1;
+                self.version = next_version();
             }
         }
     }
@@ -160,7 +171,7 @@ impl Selection {
 
     pub fn invalidate_key(&mut self) {
         self.keyed = None;
-        self.version += 1;
+        self.version = next_version();
     }
 
     /// Pixels as currently displayed (transparent key applied when enabled and prepared).
@@ -198,7 +209,7 @@ impl Selection {
                 None,
             );
         }
-        self.version += 1;
+        self.version = next_version();
         Some(dest.union(&src))
     }
 
@@ -207,17 +218,13 @@ impl Selection {
         if self.src == Rect::new(0, 0, 0, 0) {
             return vec![];
         }
+        // Outlines are in `src`-local coordinates. An inverted selection's `src` is the whole
+        // canvas at (0, 0), so its local coordinates are document coordinates and the same
+        // mapping moves it along with `dest`.
         let sx = self.dest.w as f32 / self.src.w.max(1) as f32;
         let sy = self.dest.h as f32 / self.src.h.max(1) as f32;
-        let (ox, oy) = if self.mask.is_some() && self.outline.len() > 1 { (0.0, 0.0) } else { (self.dest.x as f32, self.dest.y as f32) };
-        self.outline
-            .iter()
-            .map(|poly| {
-                poly.iter()
-                    .map(|&(x, y)| if self.outline.len() > 1 { (x, y) } else { (ox + x * sx, oy + y * sy) })
-                    .collect()
-            })
-            .collect()
+        let (ox, oy) = (self.dest.x as f32, self.dest.y as f32);
+        self.outline.iter().map(|poly| poly.iter().map(|&(x, y)| (ox + x * sx, oy + y * sy)).collect()).collect()
     }
 
     /// Apply an operation to the floating content (rotate/flip/invert/resize within a
@@ -241,7 +248,7 @@ impl Selection {
         self.content = Some(n);
         self.original = None;
         self.keyed = None;
-        self.version += 1;
+        self.version = next_version();
     }
 
     /// After the handles have stretched the floating content, resample it smoothly to its new
@@ -271,7 +278,7 @@ impl Selection {
         self.mask = None;
         self.content = Some(resized);
         self.keyed = None;
-        self.version += 1;
+        self.version = next_version();
     }
 }
 
@@ -331,6 +338,22 @@ pub fn clear_region(p: &mut Pixmap, r: Rect, mask: Option<&Mask>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_selection_gets_fresh_versions() {
+        let a = Selection::floating(raster::new_pixmap(2, 2), 0, 0);
+        let b = Selection::floating(raster::new_pixmap(2, 2), 0, 0);
+        assert_ne!(a.version, b.version);
+    }
+
+    #[test]
+    fn inverted_outline_moves_with_the_selection() {
+        let mut s = Selection::rect(Rect::new(2, 2, 4, 4)).inverted(10, 10).unwrap();
+        let before = s.outline_doc();
+        s.dest.x += 3;
+        let after = s.outline_doc();
+        assert_eq!(after[1][0].0, before[1][0].0 + 3.0);
+    }
+
     #[test]
     fn resizing_resamples_from_the_original() {
         use crate::color::Rgba;

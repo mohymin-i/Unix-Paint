@@ -107,7 +107,7 @@ fn file_menu(app: &mut PaintApp, ui: &mut Ui) {
     }
     ui.menu_button(format!("{}  Save as", ic::FLOPPY_DISK_BACK), |ui| {
         for f in Format::SAVE_CHOICES {
-            if item(ui, ic::FILE_IMAGE, f.label(), if f == Format::Png { "Ctrl+Shift+S" } else { "" }) {
+            if item(ui, ic::FILE_IMAGE, f.label(), "") {
                 app.save_as(Some(f));
             }
         }
@@ -159,7 +159,8 @@ fn edit_menu(app: &mut PaintApp, ui: &mut Ui) {
     }
     ui.separator();
     let has_sel = app.selection.is_some();
-    ui.add_enabled_ui(has_sel, |ui| {
+    let has_text_sel = app.text.as_ref().is_some_and(|t| t.selected_text().is_some());
+    ui.add_enabled_ui(has_sel || has_text_sel, |ui| {
         if item(ui, ic::SCISSORS, "Cut", "Ctrl+X") {
             app.cut();
         }
@@ -411,9 +412,10 @@ pub fn layers_panel(app: &mut PaintApp, ui: &mut Ui) {
                     let r = ui.color_edit_button_srgba(&mut c);
                     if r.changed() {
                         app.commit_pending();
-                        app.doc.background = crate::color::Rgba::from_egui(c);
+                        let c = crate::color::Rgba::from_egui(c);
+                        // Dragging through the picker records one undo step, not one per frame.
+                        app.history.doc_edit_merging(&mut app.doc, "Change background color", |d| d.background = c);
                         app.invalidate_all();
-                        app.history.mark_dirty();
                     }
                     ui.label("Background");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
