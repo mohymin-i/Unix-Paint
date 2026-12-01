@@ -136,6 +136,9 @@ fn file_menu(app: &mut PaintApp, ui: &mut Ui) {
     if item(ui, ic::SLIDERS_HORIZONTAL, "Image properties", "Ctrl+E") {
         app.dialog = Some(Dialog::properties(app));
     }
+    if item(ui, ic::GEAR, "Settings", "Ctrl+,") {
+        app.dialog = Some(Dialog::Settings);
+    }
     if item(ui, ic::INFO, "About Paint", "") {
         app.dialog = Some(Dialog::About);
     }
@@ -287,7 +290,7 @@ pub fn status_bar(app: &mut PaintApp, ui: &mut Ui) {
                         app.zoom_in(None);
                     }
                     let mut lz = app.zoom.log2();
-                    let r = ui.add_sized([140.0, 20.0], egui::Slider::new(&mut lz, (0.125f32).log2()..=(8.0f32).log2()).show_value(false));
+                    let r = ui.add_sized([140.0, 20.0], egui::Slider::new(&mut lz, (0.125f32).log2()..=(32.0f32).log2()).show_value(false));
                     if r.changed() {
                         app.zoom_request = Some(ZoomRequest::To(2f32.powf(lz)));
                     }

@@ -11,6 +11,7 @@ pub const LIST: &[(&str, &str)] = &[
     ("Ctrl+Shift+S / F12", "Save as"),
     ("Ctrl+P", "Print"),
     ("Ctrl+E", "Image properties"),
+    ("Ctrl+,", "Settings"),
     ("Ctrl+Z", "Undo"),
     ("Ctrl+Y / Ctrl+Shift+Z", "Redo"),
     ("Ctrl+X / C / V", "Cut / Copy / Paste"),
@@ -34,6 +35,7 @@ pub const LIST: &[(&str, &str)] = &[
     ("F11", "Full screen"),
     ("Ctrl+B / I / U", "Bold / italic / underline (text)"),
     ("Shift while drawing", "Constrain lines to 45°, shapes to squares"),
+    ("Shift while resizing", "Keep a selection's or pasted picture's proportions"),
     ("Right mouse button", "Draw with color 2"),
     ("Ctrl+drag selection", "Stamp a copy"),
     ("P B T E I M S", "Pencil, Brush, Text, Eraser, Picker, Magnifier, Select"),
@@ -55,7 +57,11 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
     let cmd = Modifiers::COMMAND;
     let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
 
-    if app.fullscreen && (sc(ctx, Modifiers::NONE, Key::Escape) || sc(ctx, Modifiers::NONE, Key::F11)) {
+    // macOS keeps F11 for "Show Desktop", so full screen also answers to its usual ⌃⌘F.
+    let fullscreen_key = |ctx: &egui::Context| {
+        sc(ctx, Modifiers::NONE, Key::F11) || (cfg!(target_os = "macos") && sc(ctx, Modifiers::MAC_CMD | Modifiers::CTRL, Key::F))
+    };
+    if app.fullscreen && (sc(ctx, Modifiers::NONE, Key::Escape) || fullscreen_key(ctx)) {
         app.fullscreen = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         return;
@@ -87,6 +93,8 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
         app.dialog = Some(Dialog::print(app));
     } else if sc(ctx, cmd, Key::E) {
         app.dialog = Some(Dialog::properties(app));
+    } else if sc(ctx, cmd, Key::Comma) {
+        app.dialog = Some(Dialog::Settings);
     } else if sc(ctx, cmd, Key::Y) {
         app.redo();
     } else if sc(ctx, cmd, Key::Z) {
@@ -107,12 +115,13 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
         app.zoom_request = Some(ZoomRequest::Fit);
     } else if sc(ctx, cmd, Key::Num1) {
         app.zoom_request = Some(ZoomRequest::To(1.0));
-    } else if sc(ctx, Modifiers::NONE, Key::F11) {
+    } else if fullscreen_key(ctx) {
         app.fullscreen = !app.fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(app.fullscreen));
     } else if sc(ctx, Modifiers::NONE, Key::F1) {
         app.dialog = Some(Dialog::Shortcuts);
-    } else if sc(ctx, Modifiers::NONE, Key::Delete) {
+    } else if sc(ctx, Modifiers::NONE, Key::Delete) || (cfg!(target_os = "macos") && sc(ctx, Modifiers::NONE, Key::Backspace)) {
+        // Mac keyboards label Backspace "delete" and usually have no forward-delete key.
         app.delete_selection();
     } else if sc(ctx, Modifiers::NONE, Key::Escape) {
         if app.stroke.is_some() {
@@ -217,8 +226,17 @@ fn text_keys(app: &mut PaintApp, ctx: &egui::Context) {
         let Some(t) = app.text.as_mut() else { break };
         match e {
             // Composed input (dead keys, CJK input methods) arrives as an IME commit.
-            egui::Event::Text(s) | egui::Event::Ime(egui::ImeEvent::Commit(s)) => {
+            egui::Event::Text(s) => {
                 t.insert(&s);
+                consumed = true;
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(s)) => {
+                t.preedit.clear();
+                t.insert(&s);
+                consumed = true;
+            }
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                t.preedit = text;
                 consumed = true;
             }
             egui::Event::Copy => {
@@ -238,8 +256,12 @@ fn text_keys(app: &mut PaintApp, ctx: &egui::Context) {
             }
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 let ext = modifiers.shift;
+                // ⌘← / ⌘→ jump to the start / end of the line on macOS.
+                let mac_cmd = cfg!(target_os = "macos") && modifiers.mac_cmd;
                 consumed = true;
                 match key {
+                    Key::ArrowLeft if mac_cmd => t.home(ext),
+                    Key::ArrowRight if mac_cmd => t.end(ext),
                     Key::Backspace => t.backspace(),
                     Key::Delete => t.delete(),
                     Key::Enter => t.insert("\n"),

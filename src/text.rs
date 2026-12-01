@@ -37,13 +37,14 @@ impl TextEngine {
         TextEngine { fonts, cache: SwashCache::new(), families, default_family }
     }
 
-    /// Raw bytes of the regular face of a family, for using it as the UI font.
-    pub fn family_bytes(&self, family: &str) -> Option<Vec<u8>> {
+    /// Raw bytes of the regular face of a family, for using it as the UI font, plus the face's
+    /// index within the file (macOS ships most fonts as `.ttc` collections).
+    pub fn family_bytes(&self, family: &str) -> Option<(Vec<u8>, u32)> {
         let db = self.fonts.db();
         let face = db.faces().find(|f| {
             f.families.iter().any(|(n, _)| n == family) && f.style == fontdb_style_normal() && f.weight.0 == 400
         })?;
-        db.with_face_data(face.id, |data, _| data.to_vec())
+        db.with_face_data(face.id, |data, index| (data.to_vec(), index))
     }
 }
 
@@ -62,6 +63,8 @@ pub struct TextBox {
     pub caret: usize,
     /// Selection anchor (byte offset), if a range is selected.
     pub anchor: Option<usize>,
+    /// Text the input method is still composing (shown at the caret, not yet part of `text`).
+    pub preedit: String,
     buffer: Option<Buffer>,
     /// Cache key for the rendered pixmap.
     rendered: Option<(String, TextStyle, Rgba, Option<Rgba>, f32, Pixmap)>,
@@ -73,7 +76,7 @@ pub fn pt_to_px(pt: f32, dpi: f32) -> f32 {
 
 impl TextBox {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        TextBox { x, y, w: w.max(8.0), h: h.max(8.0), text: String::new(), caret: 0, anchor: None, buffer: None, rendered: None }
+        TextBox { x, y, w: w.max(8.0), h: h.max(8.0), text: String::new(), caret: 0, anchor: None, preedit: String::new(), buffer: None, rendered: None }
     }
 
     fn attrs<'a>(style: &'a TextStyle, family: &'a str, color: Rgba) -> Attrs<'a> {

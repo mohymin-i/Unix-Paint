@@ -128,8 +128,8 @@ pub enum ZoomRequest {
     At(f32, egui::Pos2),
 }
 
-pub const ZOOM_LEVELS: [f32; 15] =
-    [0.125, 0.25, 0.333, 0.5, 0.667, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 12.0];
+pub const ZOOM_LEVELS: [f32; 18] =
+    [0.125, 0.25, 0.333, 0.5, 0.667, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 12.0, 16.0, 24.0, 32.0];
 pub const MIN_ZOOM: f32 = 0.01;
 pub const MAX_ZOOM: f32 = 32.0;
 
@@ -143,7 +143,8 @@ impl PaintApp {
         let ephemeral = script.is_some() || screenshot.is_some();
         let settings = if ephemeral { Settings::default() } else { Settings::load() };
         let text_engine = TextEngine::new();
-        let ui_font = ["Inter", "Segoe UI", "Noto Sans", "Cantarell", "Ubuntu"]
+        // Helvetica Neue ships with every macOS; the others are common on Linux desktops.
+        let ui_font = ["Inter", "Segoe UI", "Noto Sans", "Cantarell", "Ubuntu", "Helvetica Neue"]
             .iter()
             .find_map(|f| text_engine.family_bytes(f));
         theme::install_fonts(&cc.egui_ctx, ui_font);
@@ -197,7 +198,18 @@ impl PaintApp {
         if let Some(f) = file {
             app.open_path(&f);
         }
+        #[cfg(target_os = "macos")]
+        if !ephemeral {
+            crate::macos::attach(&cc.egui_ctx);
+        }
         app
+    }
+
+    /// Unsaved work that quitting now would lose (including objects not yet committed).
+    #[cfg(target_os = "macos")]
+    fn has_unsaved_work(&self) -> bool {
+        self.history.is_dirty() || self.shape.is_some() || self.selection.as_ref().is_some_and(|s| s.is_lifted())
+            || self.text.as_ref().is_some_and(|t| !t.text.trim().is_empty())
     }
 
     // ------------------------------------------------------------------ helpers
@@ -368,18 +380,21 @@ impl PaintApp {
     }
 
     fn pick_open_file(&self) -> Option<PathBuf> {
-        let mut d = rfd::FileDialog::new()
-            .set_title("Open")
-            .add_filter("All picture files", io::OPEN_EXTENSIONS)
-            .add_filter("Bitmap files", &["bmp", "dib", "rle"])
-            .add_filter("JPEG", &["jpg", "jpeg", "jpe", "jfif"])
-            .add_filter("PNG", &["png"])
-            .add_filter("GIF", &["gif"])
-            .add_filter("TIFF", &["tif", "tiff"])
-            .add_filter("WEBP", &["webp"])
-            .add_filter("ICO", &["ico"])
-            .add_filter("Paint project", &["paint"])
-            .add_filter("All files", &["*"]);
+        let mut d = rfd::FileDialog::new().set_title("Open").add_filter("All picture files", io::OPEN_EXTENSIONS);
+        // The macOS open panel has no filter menu: rfd merges every filter into one list of
+        // allowed types (where "*" would be taken literally), so the picture list is all it needs.
+        if !cfg!(target_os = "macos") {
+            d = d
+                .add_filter("Bitmap files", &["bmp", "dib", "rle"])
+                .add_filter("JPEG", &["jpg", "jpeg", "jpe", "jfif"])
+                .add_filter("PNG", &["png"])
+                .add_filter("GIF", &["gif"])
+                .add_filter("TIFF", &["tif", "tiff"])
+                .add_filter("WEBP", &["webp"])
+                .add_filter("ICO", &["ico"])
+                .add_filter("Paint project", &["paint"])
+                .add_filter("All files", &["*"]);
+        }
         if let Some(dir) = self.doc.path.as_ref().and_then(|p| p.parent()) {
             d = d.set_directory(dir);
         }
@@ -404,16 +419,44 @@ impl PaintApp {
     }
 
     pub fn save(&mut self) -> bool {
+        self.save_then(None)
+    }
+
+    /// Save, then carry on with `after` (from the "save changes?" prompt). Returns true when the
+    /// document was saved now; false when it wasn't, or when the copy-or-replace dialog opened
+    /// instead (that dialog runs `after` itself once it has saved).
+    pub fn save_then(&mut self, after: Option<After>) -> bool {
         self.commit_pending();
-        match self.doc.path.clone() {
+        let Some(p) = self.doc.path.clone() else { return self.save_as(None) };
+        match Format::from_path(&p) {
+            // Our own file (saved this session) or a Paint project: save in place.
+            Some(f) if self.doc.saved_here || f == Format::Project => self.save_to(&p, f),
+            // A picture opened from disk: keep the original unless told otherwise.
+            Some(f) => {
+                if self.settings.ask_before_saving {
+                    self.dialog = Some(Dialog::save_choice(self, after));
+                    false
+                } else if self.settings.save_edits_as_copy {
+                    self.save_copy(&p.with_file_name(copy_name(&p)), f)
+                } else {
+                    self.save_to(&p, f)
+                }
+            }
             // A picture opened from a read-only format (TGA, PNM, QOI) can't be written back
             // under its own name, so ask for a new one instead of mislabelling a PNG.
-            Some(p) => match Format::from_path(&p) {
-                Some(f) => self.save_to(&p, f),
-                None => self.save_as(None),
-            },
             None => self.save_as(None),
         }
+    }
+
+    /// Write the picture to `copy`, leaving the opened file untouched; editing continues on the copy.
+    pub fn save_copy(&mut self, copy: &Path, f: Format) -> bool {
+        let original = self.doc.title();
+        if !self.save_to(copy, f) {
+            return false;
+        }
+        let name = copy.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.notify(format!("Saved a copy as “{name}”. “{original}” is unchanged."));
+        true
     }
 
     pub fn save_as(&mut self, format: Option<Format>) -> bool {
@@ -459,6 +502,7 @@ impl PaintApp {
                     (false, false) => {}
                 }
                 self.doc.path = Some(path.to_path_buf());
+                self.doc.saved_here = true;
                 self.doc.file_size = std::fs::metadata(path).ok().map(|m| m.len());
                 self.history.mark_saved();
                 self.settings.add_recent(path.to_path_buf());
@@ -585,7 +629,7 @@ impl PaintApp {
         match io::clipboard_get_image() {
             Ok(Some(p)) => self.paste_pixmap(p),
             Ok(None) => self.notify("There's no picture on the clipboard."),
-            Err(e) => self.error(format!("Couldn't read the clipboard.\n{e}")),
+            Err(e) => self.error(format!("Couldn't paste.\n{e}")),
         }
     }
 
@@ -611,6 +655,8 @@ impl PaintApp {
         let s = Selection::floating(p, x, y);
         self.invalidate(s.dest);
         self.selection = Some(s);
+        let hint = if cfg!(target_os = "macos") { "Drag the handles to resize (hold ⇧ to keep proportions). ⌘W resizes by numbers." } else { "Drag the handles to resize (hold Shift to keep proportions). Ctrl+W resizes by numbers." };
+        self.notify(hint);
     }
 
     /// Paste a picture that egui already read from the clipboard (`Event::PasteImage`).
@@ -669,14 +715,15 @@ impl PaintApp {
         if r.is_empty() {
             return;
         }
-        let mask = if s.is_transformed() { None } else { s.mask.clone() };
+        // A free-form (or inverted) selection keeps its shape when merely moved; a stretched one
+        // has been baked into a plain rectangle by the commit above.
+        let same_size = (s.dest.w, s.dest.h) == (s.src.w, s.src.h);
+        let mask = s.mask.as_ref().filter(|_| same_size).and_then(|m| crate::selection::sub_mask(m, r.x - s.dest.x, r.y - s.dest.y, r.w, r.h));
         self.history.doc_edit(&mut self.doc, "Crop", |d| {
             d.transform_all(|p| {
                 let mut c = raster::copy_rect(p, r);
                 if let Some(m) = &mask {
-                    if m.width() == r.w as u32 && m.height() == r.h as u32 {
-                        crate::selection::apply_mask(&mut c, m);
-                    }
+                    crate::selection::apply_mask(&mut c, m);
                 }
                 c
             });
@@ -1094,12 +1141,54 @@ impl PaintApp {
     }
 }
 
+/// File name for an edited copy of `p` that doesn't exist yet, next to it:
+/// "photo.jpg" → "photo (edited).jpg", then "photo (edited 2).jpg", ...
+pub fn copy_name(p: &Path) -> String {
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (1..)
+        .map(|n| if n == 1 { format!("{stem} (edited){ext}") } else { format!("{stem} (edited {n}){ext}") })
+        .find(|name| !p.with_file_name(name).exists())
+        .unwrap()
+}
+
+/// Turn ⌘/Ctrl+X/C/V (and dedicated Cut/Copy/Paste keys) into `Cut`/`Copy`/`Paste` events, as
+/// egui-winit would with `clipboard_shortcuts` on. `Paste` carries the clipboard's text for text
+/// fields; a picture paste reads the clipboard itself (`PaintApp::paste`), in every format.
+fn clipboard_keys_to_events(raw: &mut egui::RawInput) {
+    use egui::{Event, Key};
+    let is_clip = |key: Key, m: &egui::Modifiers| {
+        matches!(key, Key::Cut | Key::Copy | Key::Paste) || (m.command_only() && matches!(key, Key::X | Key::C | Key::V))
+    };
+    if !raw.events.iter().any(|e| matches!(e, Event::Key { key, modifiers, .. } if is_clip(*key, modifiers))) {
+        return;
+    }
+    let events = std::mem::take(&mut raw.events);
+    for e in events {
+        match e {
+            Event::Key { key, pressed, modifiers, .. } if is_clip(key, &modifiers) => {
+                if !pressed {
+                    continue;
+                }
+                raw.events.push(match key {
+                    Key::X | Key::Cut => Event::Cut,
+                    Key::C | Key::Copy => Event::Copy,
+                    _ => Event::Paste(io::clipboard_get_text().unwrap_or_default().replace("\r\n", "\n")),
+                });
+            }
+            other => raw.events.push(other),
+        }
+    }
+}
+
 impl eframe::App for PaintApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Window close: ask to save first.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.dialog.is_none() {
+            if !matches!(self.dialog, Some(Dialog::Unsaved { .. })) {
+                // Any other dialog (properties, print, ...) gives way to the save prompt.
+                self.dialog = None;
                 self.request(After::Exit);
             }
         }
@@ -1113,6 +1202,23 @@ impl eframe::App for PaintApp {
                     self.set_theme(ctx, ThemePref::System);
                 }
             }
+        }
+        // Finder "Open With" / Dock drops, and ⌘Q with unsaved changes (see src/macos.rs).
+        #[cfg(target_os = "macos")]
+        {
+            // Same as the window's close button: any other dialog gives way to the save prompt.
+            if crate::macos::take_quit_request() && !self.allow_close && !matches!(self.dialog, Some(Dialog::Unsaved { .. })) {
+                self.dialog = None;
+                self.request(After::Exit);
+            }
+            // Paint holds one picture at a time, so only the first of several files opens. Files
+            // that arrive while a dialog is up wait in the queue until it closes.
+            if self.dialog.is_none() {
+                if let Some(p) = crate::macos::take_open_requests().into_iter().next() {
+                    self.request(After::Open(Some(p)));
+                }
+            }
+            crate::macos::set_unsaved(self.has_unsaved_work());
         }
         if self.script.as_ref().is_some_and(|s| s.finished) {
             self.allow_close = true;
@@ -1199,7 +1305,28 @@ impl eframe::App for PaintApp {
         self.persist_settings();
     }
 
+    /// Runs on every way out, including ones that bypass `logic` (⌘Q with nothing unsaved).
+    fn on_exit(&mut self) {
+        self.persist_settings();
+        io::clipboard_shutdown();
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.drive_script(ctx, raw);
+        clipboard_keys_to_events(raw);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn copy_names_never_clash() {
+        let dir = std::env::temp_dir().join(format!("unix-paint-copyname-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("photo.jpg");
+        assert_eq!(super::copy_name(&p), "photo (edited).jpg");
+        std::fs::write(dir.join("photo (edited).jpg"), b"x").unwrap();
+        assert_eq!(super::copy_name(&p), "photo (edited 2).jpg");
+        assert_eq!(super::copy_name(&dir.join("noext")), "noext (edited)");
     }
 }

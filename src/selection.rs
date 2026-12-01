@@ -20,12 +20,15 @@ pub struct Selection {
     keyed: Option<(Rgba, Pixmap)>,
     /// Bumped whenever the displayed pixels change (for texture caching).
     pub version: u64,
+    /// The floating pixels as first lifted or pasted, so repeated resizing always resamples from
+    /// full quality instead of compounding losses.
+    original: Option<Pixmap>,
 }
 
 impl Selection {
     pub fn rect(r: Rect) -> Self {
         let outline = vec![vec![(0.0, 0.0), (r.w as f32, 0.0), (r.w as f32, r.h as f32), (0.0, r.h as f32)]];
-        Selection { src: r, dest: r, mask: None, outline, content: None, keyed: None, version: 0 }
+        Selection { src: r, dest: r, mask: None, outline, content: None, keyed: None, version: 0, original: None }
     }
 
     /// Free-form selection from a lasso polygon in document coordinates.
@@ -55,7 +58,7 @@ impl Selection {
         let path = pb.finish()?;
         let mut mask = Mask::new(r.w as u32, r.h as u32)?;
         mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
-        Some(Selection { src: r, dest: r, mask: Some(mask), outline: vec![local], content: None, keyed: None, version: 0 })
+        Some(Selection { src: r, dest: r, mask: Some(mask), outline: vec![local], content: None, keyed: None, version: 0, original: None })
     }
 
     pub fn is_lifted(&self) -> bool {
@@ -97,7 +100,7 @@ impl Selection {
         for poly in &self.outline {
             outline.push(poly.iter().map(|&(x, y)| (self.dest.x as f32 + x * sx, self.dest.y as f32 + y * sy)).collect());
         }
-        Some(Selection { src: full, dest: full, mask: Some(mask), outline, content: None, keyed: None, version: 0 })
+        Some(Selection { src: full, dest: full, mask: Some(mask), outline, content: None, keyed: None, version: 0, original: None })
     }
 
     /// Copy the selected pixels of `p` (masked), without modifying it.
@@ -236,6 +239,37 @@ impl Selection {
         self.mask = None;
         self.outline = vec![vec![(0.0, 0.0), (w as f32, 0.0), (w as f32, h as f32), (0.0, h as f32)]];
         self.content = Some(n);
+        self.original = None;
+        self.keyed = None;
+        self.version += 1;
+    }
+
+    /// After the handles have stretched the floating content, resample it smoothly to its new
+    /// size (area averaging when shrinking, bicubic when enlarging) from the original pixels. The
+    /// nearest-neighbour preview shown while dragging becomes the final, good-quality picture.
+    pub fn resample_to_dest(&mut self) {
+        let Some(content) = self.content.as_ref() else { return };
+        let (w, h) = (self.dest.w.max(1), self.dest.h.max(1));
+        if (content.width() as i32, content.height() as i32) == (w, h) {
+            return;
+        }
+        // An inverted selection's outline is stored in document coordinates; leave it alone.
+        if self.mask.is_some() && self.outline.len() > 1 {
+            return;
+        }
+        let original = self.original.get_or_insert_with(|| content.clone());
+        let resized = raster::resize(original, w as u32, h as u32);
+        let (sx, sy) = (w as f32 / self.src.w.max(1) as f32, h as f32 / self.src.h.max(1) as f32);
+        for poly in &mut self.outline {
+            for p in poly.iter_mut() {
+                *p = (p.0 * sx, p.1 * sy);
+            }
+        }
+        // `src` keeps where the pixels came from, but takes the new size: content and placement
+        // now match 1:1. The mask was applied when the pixels were lifted.
+        self.src = Rect::new(self.src.x, self.src.y, w, h);
+        self.mask = None;
+        self.content = Some(resized);
         self.keyed = None;
         self.version += 1;
     }
@@ -251,6 +285,27 @@ pub fn apply_mask(p: &mut Pixmap, m: &Mask) {
             *px = tiny_skia::PremultipliedColorU8::from_rgba(s(px.red()), s(px.green()), s(px.blue()), s(px.alpha())).unwrap();
         }
     }
+}
+
+/// The `w` x `h` part of `m` starting at (`x`, `y`); areas outside `m` are unselected.
+pub fn sub_mask(m: &Mask, x: i32, y: i32, w: i32, h: i32) -> Option<Mask> {
+    let mut out = Mask::new(w.max(1) as u32, h.max(1) as u32)?;
+    let (mw, mh) = (m.width() as i32, m.height() as i32);
+    let src = m.data();
+    let dst = out.data_mut();
+    for yy in 0..h {
+        let sy = y + yy;
+        if sy < 0 || sy >= mh {
+            continue;
+        }
+        for xx in 0..w {
+            let sx = x + xx;
+            if sx >= 0 && sx < mw {
+                dst[(yy * w + xx) as usize] = src[(sy * mw + sx) as usize];
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Make the (masked) region transparent.
@@ -276,6 +331,44 @@ pub fn clear_region(p: &mut Pixmap, r: Rect, mask: Option<&Mask>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resizing_resamples_from_the_original() {
+        use crate::color::Rgba;
+        // A 2x2 checker: nearest-neighbour shrinking would keep one colour, area averaging blends.
+        let mut p = raster::new_pixmap(40, 40);
+        for (i, px) in p.pixels_mut().iter_mut().enumerate() {
+            let (x, y) = (i % 40, i / 40);
+            *px = if (x + y) % 2 == 0 { Rgba::BLACK.premul() } else { Rgba::WHITE.premul() };
+        }
+        let mut s = Selection::floating(p, 0, 0);
+        s.dest = Rect::new(5, 5, 10, 10);
+        s.resample_to_dest();
+        let c = s.content.as_ref().unwrap();
+        assert_eq!((c.width(), c.height()), (10, 10));
+        assert_eq!((s.src.w, s.src.h), (10, 10));
+        assert!(!s.is_transformed() || s.src.x != s.dest.x);
+        let g = raster::get_pixel(c, 5, 5).unwrap();
+        assert!(g.r > 60 && g.r < 200, "expected a blend, got {g:?}");
+        // Growing back works from the original, not from the 10x10 copy.
+        s.dest = Rect::new(5, 5, 40, 40);
+        s.resample_to_dest();
+        let c = s.content.as_ref().unwrap();
+        let (a, b) = (raster::get_pixel(c, 10, 10).unwrap(), raster::get_pixel(c, 11, 10).unwrap());
+        assert!(a.r < 60 && b.r > 200, "original detail lost: {a:?} {b:?}");
+    }
+
+    #[test]
+    fn sub_mask_offsets_and_clips() {
+        let mut m = Mask::new(4, 4).unwrap();
+        m.data_mut()[5] = 200; // (1, 1)
+        let s = super::sub_mask(&m, 1, 1, 3, 3).unwrap();
+        assert_eq!(s.data()[0], 200);
+        // Partly outside the source: the outside is unselected.
+        let s = super::sub_mask(&m, -1, -1, 3, 3).unwrap();
+        assert_eq!(s.data()[2 * 3 + 2], 200);
+        assert_eq!(s.data()[0], 0);
+    }
+
     use super::*;
 
     #[test]

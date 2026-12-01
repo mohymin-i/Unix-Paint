@@ -18,6 +18,19 @@ pub enum Dialog {
     EditColors(ColorState),
     Print(PrintState),
     RenameLayer { index: usize, name: String },
+    /// Saving a picture opened from disk: save a copy or replace the original?
+    SaveChoice(SaveChoice),
+    Settings,
+}
+
+pub struct SaveChoice {
+    pub as_copy: bool,
+    /// Name of the copy without its extension (the format stays the original's).
+    pub stem: String,
+    pub ext: String,
+    pub dont_ask: bool,
+    /// What the "save changes?" prompt was about to do (new, open, exit) once saved.
+    pub after: Option<After>,
 }
 
 pub struct Props {
@@ -86,6 +99,14 @@ impl Dialog {
         Dialog::EditColors(ColorState { h, s, v, hex: c.hex(), secondary, original: c })
     }
 
+    pub fn save_choice(app: &PaintApp, after: Option<After>) -> Dialog {
+        let p = app.doc.path.clone().unwrap_or_default();
+        let name = std::path::PathBuf::from(crate::app::copy_name(&p));
+        let stem = name.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        Dialog::SaveChoice(SaveChoice { as_copy: app.settings.save_edits_as_copy, stem, ext, dont_ask: false, after })
+    }
+
     pub fn print(app: &PaintApp) -> Dialog {
         let printers = crate::platform::list_printers();
         let w = app.doc.width as f32;
@@ -112,11 +133,17 @@ fn units_per_px(u: Units, dpi: f32) -> f32 {
     }
 }
 
+/// A right-aligned row of dialog buttons. Its height is fixed: a plain right-to-left layout
+/// would stretch to the dialog's remembered height and leave a gap above the buttons.
+fn button_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), add).inner
+}
+
 fn footer(ui: &mut Ui, primary: &str) -> (bool, bool) {
     ui.add_space(10.0);
     let mut ok = false;
     let mut cancel = false;
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    button_row(ui, |ui| {
         if ui.add(egui::Button::new("Cancel").min_size(vec2(96.0, 30.0))).clicked() {
             cancel = true;
         }
@@ -147,7 +174,8 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
     let mut keep = true;
     let pal = app.palette;
     let frame = egui::Frame::new().fill(pal.panel).corner_radius(10.0).inner_margin(egui::Margin::same(22)).stroke(EStroke::new(1.0, pal.border));
-    let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(frame);
+    // One id per kind of dialog, so none inherits the size another one left behind.
+    let modal = egui::Modal::new(egui::Id::unique(("dialog", std::mem::discriminant(&dialog)))).frame(frame);
     let resp = modal.show(ctx, |ui| {
         ui.set_min_width(340.0);
         ui.set_max_width(if matches!(dialog, Dialog::EditColors(_)) { 560.0 } else { 440.0 });
@@ -156,7 +184,7 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 title(ui, t);
                 ui.label(text.as_str());
                 ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                button_row(ui, |ui| {
                     if ui.add(egui::Button::new("OK").min_size(vec2(96.0, 30.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         keep = false;
                     }
@@ -166,21 +194,23 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 title(ui, "Paint");
                 ui.label(format!("Do you want to save changes to {}?", app.doc.title()));
                 ui.add_space(14.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                button_row(ui, |ui| {
                     if ui.add(egui::Button::new("Cancel").min_size(vec2(90.0, 30.0))).clicked() {
                         keep = false;
                     }
                     if ui.add(egui::Button::new("Don't save").min_size(vec2(90.0, 30.0))).clicked() {
                         keep = false;
+                        // Don't mark the document saved: if the user then cancels the Open
+                        // dialog (or the file fails to load) the picture stays and is still unsaved.
+                        // New/Open reset the history themselves, and Exit doesn't need it.
                         let a = after.clone();
-                        app.history.mark_saved();
                         app.proceed(a);
                     }
                     let b = egui::Button::new(egui::RichText::new("Save").color(on_accent(&pal))).fill(pal.accent).min_size(vec2(90.0, 30.0));
                     if ui.add(b).clicked() {
                         keep = false;
                         let a = after.clone();
-                        if app.save() {
+                        if app.save_then(Some(a.clone())) {
                             app.proceed(a);
                         }
                     }
@@ -198,7 +228,7 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 ui.label("A from-scratch rebuild of Windows Paint for Linux and macOS, written in Rust.");
                 ui.label(egui::RichText::new("Not affiliated with Microsoft. Icons: Phosphor (MIT).").small().color(pal.text_dim));
                 ui.add_space(10.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                button_row(ui, |ui| {
                     if ui.add(egui::Button::new("OK").min_size(vec2(96.0, 30.0))).clicked() {
                         keep = false;
                     }
@@ -216,7 +246,7 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                     });
                 });
                 ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                button_row(ui, |ui| {
                     if ui.add(egui::Button::new("Close").min_size(vec2(96.0, 30.0))).clicked() {
                         keep = false;
                     }
@@ -385,7 +415,8 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                                 ui.end_row();
                             }
                             ui.label("Hex");
-                            let r = ui.add(egui::TextEdit::singleline(&mut c.hex).desired_width(84.0));
+                            // Sized explicitly: in a grid a text field only gets the column's (narrow) width.
+                            let r = ui.add_sized([92.0, 22.0], egui::TextEdit::singleline(&mut c.hex));
                             if r.changed() {
                                 if let Some(p) = Rgba::parse_hex(&c.hex) {
                                     let (h, s, v) = p.to_hsv();
@@ -485,7 +516,8 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                         landscape: p.landscape,
                         fit: p.fit,
                         scale: p.scale,
-                        center: p.center_h || p.center_v,
+                        center_h: p.center_h,
+                        center_v: p.center_v,
                         margin_mm: p.margin_mm,
                     };
                     app.commit_pending();
@@ -495,6 +527,105 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                     }
                 } else if cancel {
                     keep = false;
+                }
+            }
+            Dialog::SaveChoice(c) => {
+                let original = app.doc.path.clone().unwrap_or_default();
+                let original_name = app.doc.title();
+                title(ui, "Save changes");
+                ui.label(format!("“{original_name}” was opened from your files."));
+                ui.add_space(8.0);
+                ui.checkbox(&mut c.as_copy, "Save as a copy and keep the original unchanged");
+                let target = original.with_file_name(format!("{}{}", c.stem.trim(), c.ext));
+                let name_ok = !c.stem.trim().is_empty() && !c.stem.contains('/') && !c.stem.contains('\0');
+                if c.as_copy {
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        ui.label("Name");
+                        ui.add_sized([230.0, 22.0], egui::TextEdit::singleline(&mut c.stem));
+                        ui.label(c.ext.as_str());
+                    });
+                    let warn = |ui: &mut Ui, t: &str| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(egui::RichText::new(t).small().color(Color32::from_rgb(220, 140, 40)));
+                        });
+                    };
+                    if !name_ok {
+                        warn(ui, "Type a name for the copy.");
+                    } else if target == original {
+                        warn(ui, "That is the original's name, so the original will be replaced.");
+                    } else if target.exists() {
+                        warn(ui, "A file with this name already exists and will be replaced.");
+                    }
+                } else {
+                    ui.label(egui::RichText::new("Your edits will overwrite the original file.").small().color(pal.text_dim));
+                }
+                ui.add_space(8.0);
+                ui.checkbox(&mut c.dont_ask, "Don't show this again");
+                ui.label(egui::RichText::new("Your choice is remembered; change it any time in Settings.").small().color(pal.text_dim));
+                ui.add_space(10.0);
+                let (mut save, mut save_as) = (false, false);
+                button_row(ui, |ui| {
+                    if ui.add(egui::Button::new("Cancel").min_size(vec2(90.0, 30.0))).clicked() {
+                        keep = false;
+                    }
+                    if ui.add(egui::Button::new("Save as…").min_size(vec2(90.0, 30.0))).clicked() {
+                        save_as = true;
+                    }
+                    let b = egui::Button::new(egui::RichText::new("Save").color(on_accent(&pal))).fill(pal.accent).min_size(vec2(90.0, 30.0));
+                    if ui.add_enabled(name_ok || !c.as_copy, b).clicked() {
+                        save = true;
+                    }
+                });
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && (name_ok || !c.as_copy) {
+                    save = true;
+                }
+                if save || save_as {
+                    keep = false;
+                    if c.dont_ask {
+                        app.settings.ask_before_saving = false;
+                        app.settings.save_edits_as_copy = c.as_copy;
+                        app.persist_settings();
+                    }
+                    let after = c.after.take();
+                    let saved = if save_as {
+                        app.save_as(None)
+                    } else {
+                        // `save_then` only opens this dialog for formats it can write.
+                        let f = crate::io::Format::from_path(&original).unwrap_or(crate::io::Format::Png);
+                        if c.as_copy { app.save_copy(&target, f) } else { app.save_to(&original, f) }
+                    };
+                    if let (true, Some(a)) = (saved, after) {
+                        app.proceed(a);
+                    }
+                }
+            }
+            Dialog::Settings => {
+                title(ui, "Settings");
+                ui.label(egui::RichText::new("Saving").strong());
+                ui.checkbox(&mut app.settings.save_edits_as_copy, "Save edits to opened pictures as a copy");
+                ui.label(egui::RichText::new("The original file stays unchanged; the copy goes next to it, e.g. “photo (edited).jpg”.").small().color(pal.text_dim));
+                ui.add_space(4.0);
+                ui.checkbox(&mut app.settings.ask_before_saving, "Ask before saving an opened picture");
+                ui.label(egui::RichText::new("Offers the choice between saving a copy and replacing the original.").small().color(pal.text_dim));
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Appearance").strong());
+                ui.horizontal(|ui| {
+                    for (label, pref) in [("Light", crate::settings::ThemePref::Light), ("Dark", crate::settings::ThemePref::Dark), ("Use system setting", crate::settings::ThemePref::System)] {
+                        if ui.radio(app.settings.theme == pref, label).clicked() {
+                            app.pending_theme = Some(pref);
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                button_row(ui, |ui| {
+                    if ui.add(egui::Button::new("Close").min_size(vec2(96.0, 30.0))).clicked() {
+                        keep = false;
+                    }
+                });
+                if !keep {
+                    app.persist_settings();
                 }
             }
             Dialog::RenameLayer { index, name } => {

@@ -362,7 +362,8 @@ pub fn to_monochrome(p: &mut Pixmap) {
         }
         let l = 0.299 * c.red() as f32 + 0.587 * c.green() as f32 + 0.114 * c.blue() as f32;
         let v = if l >= 128.0 { 255 } else { 0 };
-        *px = Rgba::rgb(v, v, v).premul();
+        // Keep the alpha: a soft edge on a transparent background must not turn into a solid fringe.
+        *px = Rgba { r: v, g: v, b: v, a: c.alpha() }.premul();
     }
 }
 

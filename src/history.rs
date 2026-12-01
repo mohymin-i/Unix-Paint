@@ -95,11 +95,10 @@ impl History {
         if rect.is_empty() || layer >= doc.layers.len() || Arc::ptr_eq(&full_before, &doc.layers[layer].pixels) {
             return;
         }
+        // Store only the pixels that really changed: selection moves report the whole layer.
+        let Some(rect) = changed_bounds(&full_before, &doc.layers[layer].pixels, rect) else { return };
         let before = raster::copy_rect(&full_before, rect);
         let after = raster::copy_rect(&doc.layers[layer].pixels, rect);
-        if before.data() == after.data() {
-            return;
-        }
         self.push(Step { label: label.into(), change: Change::Patch { layer, x: rect.x, y: rect.y, before, after } });
     }
 
@@ -167,6 +166,32 @@ impl History {
     }
 }
 
+/// Bounding box of the pixels that differ between `a` and `b` inside `r` (same-sized pixmaps).
+fn changed_bounds(a: &Pixmap, b: &Pixmap, r: Rect) -> Option<Rect> {
+    if (a.width(), a.height()) != (b.width(), b.height()) {
+        return Some(r);
+    }
+    let w = a.width() as usize;
+    let (pa, pb) = (a.pixels(), b.pixels());
+    let (x0, x1) = (r.x as usize, r.right() as usize);
+    let row = |y: i32| {
+        let o = y as usize * w;
+        (&pa[o + x0..o + x1], &pb[o + x0..o + x1])
+    };
+    let top = (r.y..r.bottom()).find(|&y| { let (ra, rb) = row(y); ra != rb })?;
+    let bottom = (top..r.bottom()).rev().find(|&y| { let (ra, rb) = row(y); ra != rb })?;
+    let (mut left, mut right) = (x1, x0);
+    for y in top..=bottom {
+        let (ra, rb) = row(y);
+        if let Some(i) = ra.iter().zip(rb).position(|(p, q)| p != q) {
+            left = left.min(x0 + i);
+            let j = ra.iter().zip(rb).rposition(|(p, q)| p != q).unwrap_or(i);
+            right = right.max(x0 + j + 1);
+        }
+    }
+    Some(Rect::new(left as i32, top, (right - left) as i32, bottom - top + 1))
+}
+
 fn apply(doc: &mut Document, c: &Change, undo: bool) {
     match c {
         Change::Patch { layer, x, y, before, after } => {
@@ -182,6 +207,22 @@ fn apply(doc: &mut Document, c: &Change, undo: bool) {
 mod tests {
     use super::*;
     use crate::color::Rgba;
+
+    #[test]
+    fn patches_shrink_to_the_changed_pixels() {
+        let mut d = Document::new(100, 80);
+        let mut h = History::default();
+        h.begin_selection(&d);
+        d.layers[0].pixels_mut().pixels_mut()[10 * 100 + 20] = Rgba::rgb(1, 2, 3).premul();
+        d.layers[0].pixels_mut().pixels_mut()[30 * 100 + 50] = Rgba::rgb(1, 2, 3).premul();
+        h.end_selection(&d, "Move selection");
+        // Two changed pixels, at (20,10) and (50,30): a 31 x 21 patch, not the whole layer.
+        assert_eq!(h.undo.last().unwrap().bytes(), 2 * 31 * 21 * 4);
+        h.undo(&mut d);
+        assert!(d.layers[0].pixels.pixels().iter().all(|p| p.alpha() == 0));
+        h.redo(&mut d);
+        assert_eq!(raster::get_pixel(&d.layers[0].pixels, 50, 30), Some(Rgba::rgb(1, 2, 3)));
+    }
 
     #[test]
     fn patch_undo_redo() {

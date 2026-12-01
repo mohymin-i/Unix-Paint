@@ -7,6 +7,8 @@ mod doc;
 mod history;
 mod icons;
 mod io;
+#[cfg(target_os = "macos")]
+mod macos;
 mod platform;
 mod raster;
 mod script;
@@ -59,8 +61,15 @@ fn main() -> eframe::Result {
                 println!("unix-paint {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            // Very old macOS versions pass a process serial number to apps started from Finder.
+            _ if a.starts_with("-psn_") => {}
             _ => file = Some(PathBuf::from(a)),
         }
+    }
+    // Scripted and screenshot runs stay isolated from Finder and the Quit menu.
+    #[cfg(target_os = "macos")]
+    if script.is_none() && screenshot.is_none() {
+        macos::prepare();
     }
     let icon = app_icon();
     let options = eframe::NativeOptions {
@@ -71,6 +80,10 @@ fn main() -> eframe::Result {
             .with_min_inner_size([640.0, 420.0])
             .with_icon(icon)
             .with_drag_and_drop(true),
+        // Cut/copy/paste keys are turned into clipboard events by the app itself (see
+        // `PaintApp::raw_input_hook`): egui-winit's own handling only knows PNG/TIFF pictures
+        // and sends nothing at all when the clipboard holds another format.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     eframe::run_native("Paint", options, Box::new(move |cc| Ok(Box::new(app::PaintApp::new(cc, file, screenshot, script)))))

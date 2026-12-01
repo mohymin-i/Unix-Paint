@@ -14,6 +14,11 @@ pub fn palette_of(ui: &egui::Ui) -> theme::Palette {
 /// "Ctrl+S" reads "⌘S".
 pub fn shortcut_label(s: &str) -> std::borrow::Cow<'_, str> {
     if cfg!(target_os = "macos") {
+        match s {
+            "Del" | "Delete" => return "⌫".into(),
+            "F11" => return "⌃⌘F".into(),
+            _ => {}
+        }
         s.replace("Alt+F4", "⌘Q").replace("Ctrl+Shift+", "⇧⌘").replace("Ctrl+", "⌘").into()
     } else {
         s.into()

@@ -26,6 +26,8 @@ pub struct CanvasState {
     pub resize_drag: Option<(u8, u32, u32)>,
     set_scroll: Option<Vec2>,
     button: Option<egui::PointerButton>,
+    /// The current press is a macOS Control-click, handled as the secondary button.
+    ctrl_click: bool,
     last_click: Option<(Instant, Pos2)>,
 }
 
@@ -40,6 +42,7 @@ impl Default for CanvasState {
             resize_drag: None,
             set_scroll: None,
             button: None,
+            ctrl_click: false,
             last_click: None,
         }
     }
@@ -51,6 +54,7 @@ impl CanvasState {
         self.drag = None;
         self.resize_drag = None;
         self.button = None;
+        self.ctrl_click = false;
     }
 }
 
@@ -154,7 +158,8 @@ pub fn canvas(app: &mut PaintApp, ui: &mut egui::Ui) {
         let mut overlays_changed = false;
 
         // ---- zoom requests (from commands, wheel, magnifier)
-        let ctrl_wheel = ui.input(|i| if i.modifiers.command { i.zoom_delta() } else { 1.0 });
+        // Ctrl/⌘ + wheel, and trackpad pinch (which arrives without any modifier held).
+        let ctrl_wheel = ui.input(|i| i.zoom_delta());
         if ctrl_wheel != 1.0 {
             if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| view_rect.contains(*p)) {
                 let z = (app.zoom * ctrl_wheel).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -370,6 +375,28 @@ fn draw(app: &mut PaintApp, ui: &mut egui::Ui, overlays_changed: bool) {
         let rh = egui::Rect::from_center_size(r.right_bottom(), vec2(7.0, 7.0));
         painter.rect(rh, 2.0, Color32::WHITE, EStroke::new(1.0, pal.accent), egui::StrokeKind::Middle);
         if let Some((cx, cy, ch)) = tb.caret_pos() {
+            // Turn on the input method (dead keys, compose, CJK) and place its candidate window
+            // at the caret; composed text arrives as `ImeEvent::Commit` (see shortcuts.rs).
+            let caret = egui::Rect::from_min_size(app.to_screen(tb.x + cx, tb.y + cy), vec2(1.0, ch * z));
+            ctx.output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Normal,
+                    rect: r,
+                    cursor_rect: caret,
+                    should_interrupt_composition: false,
+                })
+            });
+            if !tb.preedit.is_empty() {
+                // Composition in progress: show it underlined at the caret, as native editors do.
+                let font = egui::FontId::proportional((ch * z * 0.8).max(8.0));
+                let col = app.settings.primary.to_egui().to_opaque();
+                let galley = painter.layout_no_wrap(tb.preedit.clone(), font, col);
+                let at = app.to_screen(tb.x + cx, tb.y + cy);
+                let box_r = egui::Rect::from_min_size(at, vec2(galley.size().x + 2.0, ch * z));
+                painter.rect_filled(box_r, 0.0, Color32::from_white_alpha(230));
+                painter.galley(at + vec2(1.0, (ch * z - galley.size().y) / 2.0), galley, col);
+                painter.line_segment([box_r.left_bottom(), box_r.right_bottom()], EStroke::new(1.0, col));
+            }
             if (t * 2.0) as i32 % 2 == 0 || ui.input(|i| i.time_since_last_scroll() < 0.5) {
                 let a = app.to_screen(tb.x + cx, tb.y + cy);
                 painter.line_segment([a, a + vec2(0.0, ch * z)], EStroke::new(1.5, app.settings.primary.to_egui().to_opaque()));
@@ -506,6 +533,20 @@ fn handle_input(app: &mut PaintApp, ui: &mut egui::Ui, _resp: &egui::Response, v
             i.pointer.button_double_clicked(egui::PointerButton::Primary),
         )
     });
+    // On macOS, Control-click is the right click of one-button mice and trackpads.
+    let (mut pressed, mut released) = (pressed, released);
+    if cfg!(target_os = "macos") {
+        if pressed == Some(egui::PointerButton::Primary) {
+            app.canvas.ctrl_click = mods.ctrl && !mods.command;
+            if app.canvas.ctrl_click {
+                pressed = Some(egui::PointerButton::Secondary);
+            }
+        }
+        if released == Some(egui::PointerButton::Primary) && app.canvas.ctrl_click {
+            app.canvas.ctrl_click = false;
+            released = Some(egui::PointerButton::Secondary);
+        }
+    }
     let space = ui.input(|i| i.key_down(egui::Key::Space)) && app.text.is_none();
     let mut changed = false;
 
@@ -778,6 +819,10 @@ fn on_press(app: &mut PaintApp, p: Pos2, b: egui::PointerButton, mods: egui::Mod
                                 Some(t) => layer.draw_pixmap(0, 0, px.as_ref(), &tiny_skia::PixmapPaint::default(), t, None),
                                 None => raster::draw_over(layer, &px, dest.x, dest.y, 1.0),
                             }
+                            // The copy lands under the floating selection; when that is drawn as
+                            // its own texture the canvas must be refreshed or the copy only shows
+                            // up once something else repaints that area.
+                            app.invalidate(dest.inflate(1));
                         }
                     } else {
                         // Copy the pixels without leaving a hole behind.
@@ -1066,6 +1111,14 @@ fn on_release(app: &mut PaintApp, p: Pos2, _mods: egui::Modifiers) {
             let mut t = TextBox::new(x0, y0, w, h);
             t.layout(&mut app.text_engine, &app.settings.text, app.doc.dpi);
             app.text = Some(t);
+        }
+        Some(Drag::ResizeSel { .. }) => {
+            if let Some(s) = app.selection.as_mut() {
+                let before = s.dest.union(&s.src);
+                s.resample_to_dest();
+                let r = before.union(&s.dest.union(&s.src)).inflate(2);
+                app.invalidate(r);
+            }
         }
         Some(Drag::CanvasResize) => {
             if let Some((_, w, h)) = app.canvas.resize_drag.take() {

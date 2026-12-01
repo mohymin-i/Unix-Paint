@@ -71,6 +71,10 @@ pub struct Settings {
     pub new_width: u32,
     pub new_height: u32,
     pub units: Units,
+    /// Saving edits to a picture opened from disk writes a copy and leaves the original alone.
+    pub save_edits_as_copy: bool,
+    /// Ask (copy or replace?) the first time an opened picture is saved.
+    pub ask_before_saving: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -106,6 +110,8 @@ impl Default for Settings {
             new_width: crate::doc::DEFAULT_WIDTH,
             new_height: crate::doc::DEFAULT_HEIGHT,
             units: Units::Pixels,
+            save_edits_as_copy: true,
+            ask_before_saving: true,
         }
     }
 }

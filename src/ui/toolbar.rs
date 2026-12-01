@@ -49,7 +49,7 @@ pub fn icon_button(ui: &mut Ui, icon: &str, selected: bool, size: f32, tip: &str
     }
     let fs = if size >= BIG { 22.0 } else { 17.0 };
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(fs), pal.text);
-    resp.on_hover_text(tip)
+    resp.on_hover_text(crate::ui::shortcut_label(tip))
 }
 
 /// A button with a drop-down caret; returns the response to anchor a popup on.

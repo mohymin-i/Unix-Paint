@@ -67,17 +67,24 @@ impl Format {
 }
 
 pub const OPEN_EXTENSIONS: &[&str] =
-    &["png", "jpg", "jpeg", "jpe", "jfif", "bmp", "dib", "gif", "tif", "tiff", "webp", "ico", "tga", "pnm", "qoi", "paint"];
+    &["png", "jpg", "jpeg", "jpe", "jfif", "bmp", "dib", "rle", "gif", "tif", "tiff", "webp", "ico", "tga", "pnm", "pbm", "pgm", "ppm", "pam", "qoi", "paint"];
 
 /// Decode a picture file, honouring the EXIF orientation (photos from phones and cameras).
 fn decode(path: &Path) -> Result<Pixmap> {
+    let invalid = format!("{} is not a valid picture, or its format is not supported.", path.display());
+    let reader = image::ImageReader::open(path).with_context(|| format!("Can't open {}", path.display()))?;
+    decode_reader(reader, &invalid)
+}
+
+/// Decode encoded picture data of any supported format (clipboard contents).
+fn decode_bytes(bytes: &[u8]) -> Result<Pixmap> {
+    decode_reader(image::ImageReader::new(std::io::Cursor::new(bytes)), "The clipboard holds a picture in a format Paint can't read.")
+}
+
+fn decode_reader<R: std::io::BufRead + std::io::Seek>(reader: image::ImageReader<R>, invalid: &str) -> Result<Pixmap> {
     use image::ImageDecoder;
-    let invalid = || format!("{} is not a valid picture, or its format is not supported.", path.display());
-    let mut decoder = image::ImageReader::open(path)
-        .with_context(|| format!("Can't open {}", path.display()))?
-        .with_guessed_format()?
-        .into_decoder()
-        .with_context(invalid)?;
+    let invalid = || invalid.to_string();
+    let mut decoder = reader.with_guessed_format()?.into_decoder().with_context(invalid)?;
     let (w, h) = decoder.dimensions();
     if w > crate::doc::MAX_DIM || h > crate::doc::MAX_DIM {
         bail!("The picture is too large ({w} × {h}).");
@@ -320,6 +327,17 @@ pub fn clipboard_get_text() -> Result<String> {
 }
 
 pub fn clipboard_set_image(p: &Pixmap) -> Result<()> {
+    // macOS: PNG and TIFF side by side (arboard writes TIFF only, which some apps don't read).
+    #[cfg(target_os = "macos")]
+    {
+        let rgba = raster::to_image(p);
+        let (mut png, mut tiff) = (std::io::Cursor::new(Vec::new()), std::io::Cursor::new(Vec::new()));
+        let encoded = rgba.write_to(&mut png, image::ImageFormat::Png).is_ok() && rgba.write_to(&mut tiff, image::ImageFormat::Tiff).is_ok();
+        if encoded && crate::macos::pasteboard_set_image(png.get_ref(), tiff.get_ref()) {
+            LOCAL_COPY.with(|l| l.borrow_mut().take());
+            return Ok(());
+        }
+    }
     let bytes = p.clone().take_demultiplied();
     let img = arboard::ImageData { width: p.width() as usize, height: p.height() as usize, bytes: bytes.into() };
     match with_clipboard(|cb| cb.set_image(img)) {
@@ -361,27 +379,58 @@ fn path_from_clipboard_text(text: &str) -> Option<std::path::PathBuf> {
     Some(String::from_utf8_lossy(&bytes).into_owned().into())
 }
 
+/// The picture on the clipboard, looked for in this order:
+/// 1. files copied in a file manager (the picture in the file, at full quality, any format
+///    Paint opens — also what Finder's ⌘C gives, rather than the file's icon);
+/// 2. picture data in any format the platform offers (macOS: PNG, JPEG, GIF, BMP, WebP, TIFF or
+///    anything macOS can render; Linux: `image/png`, then other `image/*` types via
+///    `wl-paste`/`xclip` when installed);
+/// 3. a file path or `file://` URI copied as text;
+/// 4. the last picture copied in this app, when the system clipboard is unavailable.
 pub fn clipboard_get_image() -> Result<Option<Pixmap>> {
     let local = || LOCAL_COPY.with(|l| l.borrow().clone());
-    match with_clipboard(|cb| cb.get_image()) {
+    if let Ok(files) = with_clipboard(|cb| cb.get().file_list()) {
+        let mut failure = None;
+        for f in files.iter().filter(|f| f.is_file()) {
+            match load_pixmap(f) {
+                Ok(p) => return Ok(Some(p)),
+                Err(_) => {
+                    let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    failure = Some(anyhow!("The copied file “{name}” is not a picture Paint can open."));
+                }
+            }
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(bytes) = crate::macos::pasteboard_image_data() {
+        return decode_bytes(&bytes).map(Some);
+    }
+    let err = match with_clipboard(|cb| cb.get_image()) {
         Ok(img) => {
             let rgba = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
                 .ok_or_else(|| anyhow!("bad clipboard image"))?;
-            Ok(Some(raster::from_image(&rgba)))
+            return Ok(Some(raster::from_image(&rgba)));
         }
-        Err(e) => {
-            // A copied file path is also accepted (file managers put URIs on the clipboard).
-            if let Ok(text) = clipboard_get_text() {
-                if let Some(path) = path_from_clipboard_text(&text).filter(|p| p.is_file()) {
-                    return load_pixmap(&path).map(Some);
-                }
-            }
-            match (local(), e.downcast_ref::<arboard::Error>()) {
-                (Some(p), _) => Ok(Some(p)),
-                (None, Some(arboard::Error::ContentNotAvailable)) => Ok(None),
-                (None, _) => Err(e),
-            }
+        Err(e) => e,
+    };
+    #[cfg(not(target_os = "macos"))]
+    if let Some(bytes) = crate::platform::clipboard_image_via_tools() {
+        if let Ok(p) = decode_bytes(&bytes) {
+            return Ok(Some(p));
         }
+    }
+    if let Ok(text) = clipboard_get_text() {
+        if let Some(path) = path_from_clipboard_text(&text).filter(|p| p.is_file()) {
+            return load_pixmap(&path).map(Some);
+        }
+    }
+    match (local(), err.downcast_ref::<arboard::Error>()) {
+        (Some(p), _) => Ok(Some(p)),
+        (None, Some(arboard::Error::ContentNotAvailable)) => Ok(None),
+        (None, _) => Err(err),
     }
 }
 
@@ -446,6 +495,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         save(&d, &dir.join("clean.png"), Format::Png).unwrap();
         assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("unix-paint-tmp")));
+    }
+
+    #[test]
+    fn clipboard_bytes_decode_in_any_format() {
+        let mut rgba = image::RgbaImage::new(6, 4);
+        for p in rgba.pixels_mut() {
+            *p = image::Rgba([10, 200, 30, 255]);
+        }
+        for f in [image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::Bmp, image::ImageFormat::Gif, image::ImageFormat::Tiff, image::ImageFormat::WebP] {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(rgba.clone()).to_rgb8().write_to(&mut buf, f).unwrap();
+            let p = decode_bytes(buf.get_ref()).unwrap_or_else(|e| panic!("{f:?}: {e}"));
+            assert_eq!((p.width(), p.height()), (6, 4), "{f:?}");
+            let c = raster::get_pixel(&p, 2, 2).unwrap();
+            assert!(c.g > 150 && c.r < 60, "{f:?} {c:?}");
+        }
+        assert!(decode_bytes(b"not a picture").is_err());
     }
 
     #[test]

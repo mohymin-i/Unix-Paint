@@ -6,6 +6,8 @@
 //!   color1 #RRGGBB / color2 #RRGGBB / size N / outline <Media> / fill <Media>
 //!   down X Y [right] / move X Y / up X Y / drag X0 Y0 X1 Y1 [steps] [right] / click X Y [right]
 //!   key Ctrl+Shift+Z / type some text / cmd <name> / wait N / shot PATH / save PATH / open PATH / quit
+//!   hold Ctrl[+Shift…] / hold none   (keep modifiers down across the following lines, e.g. a drag)
+//!   ime preedit TEXT / ime commit TEXT  (input-method events, as from a dead key or CJK IME)
 
 use crate::app::{PaintApp, Tool};
 use crate::brush::{BrushKind, Media};
@@ -21,6 +23,8 @@ pub struct Script {
     wait: u32,
     shot_pending: Option<Arc<AtomicBool>>,
     mods_set: bool,
+    /// Modifiers kept down by `hold`.
+    held: Modifiers,
     pub finished: bool,
 }
 
@@ -55,7 +59,7 @@ impl Script {
             }
         }
         // Let the window settle first.
-        Ok(Script { lines, wait: 8, shot_pending: None, mods_set: false, finished: false })
+        Ok(Script { lines, wait: 8, shot_pending: None, mods_set: false, held: Modifiers::NONE, finished: false })
     }
 }
 
@@ -65,6 +69,8 @@ fn parse_key(s: &str) -> Option<(Modifiers, Key)> {
     for part in s.split('+') {
         match part.to_lowercase().as_str() {
             "ctrl" | "cmd" => m = m | Modifiers::COMMAND,
+            // The physical Control key, which on macOS is not the command key.
+            "control" => m = m | Modifiers::CTRL,
             "shift" => m = m | Modifiers::SHIFT,
             "alt" => m = m | Modifiers::ALT,
             other => key = Key::from_name(other).or_else(|| Key::from_name(&other.to_uppercase())).or_else(|| Key::from_name(part)),
@@ -78,7 +84,7 @@ impl PaintApp {
         let Some(mut sc) = self.script.take() else { return };
         ctx.request_repaint();
         if sc.mods_set {
-            raw.events.push(Event::ModifiersChanged(Modifiers::NONE));
+            raw.events.push(Event::ModifiersChanged(sc.held));
             sc.mods_set = false;
         }
         if let Some(flag) = &sc.shot_pending {
@@ -179,7 +185,7 @@ impl PaintApp {
             "down" | "up" => {
                 let p = pos();
                 raw.events.push(Event::PointerMoved(p));
-                raw.events.push(Event::PointerButton { pos: p, button, pressed: parts[0] == "down", modifiers: Modifiers::NONE });
+                raw.events.push(Event::PointerButton { pos: p, button, pressed: parts[0] == "down", modifiers: sc.held });
             }
             "key" => {
                 if let Some((m, k)) = parts.get(1).and_then(|s| parse_key(s)) {
@@ -188,6 +194,22 @@ impl PaintApp {
                     raw.events.push(Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m });
                     raw.events.push(Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: m });
                 }
+            }
+            "hold" => {
+                let arg = parts.get(1).copied().unwrap_or("none");
+                sc.held = if arg.eq_ignore_ascii_case("none") {
+                    Modifiers::NONE
+                } else {
+                    parse_key(&format!("{arg}+A")).map(|(m, _)| m).unwrap_or(Modifiers::NONE)
+                };
+                raw.events.push(Event::ModifiersChanged(sc.held));
+            }
+            "ime" => {
+                let text = line.splitn(3, ' ').nth(2).unwrap_or("").to_string();
+                raw.events.push(Event::Ime(match parts.get(1).copied() {
+                    Some("commit") => egui::ImeEvent::Commit(text),
+                    _ => egui::ImeEvent::Preedit { text, active_range_chars: None },
+                }));
             }
             "type" => {
                 let text = line.splitn(2, ' ').nth(1).unwrap_or("").replace("\\n", "\n");
@@ -263,6 +285,8 @@ impl PaintApp {
             "dark" => self.pending_theme = Some(crate::settings::ThemePref::Dark),
             "light" => self.pending_theme = Some(crate::settings::ThemePref::Light),
             "commit" => self.commit_pending(),
+            "savecopy" => self.settings.save_edits_as_copy = args.first() != Some(&"off"),
+            "asksave" => self.settings.ask_before_saving = args.first() != Some(&"off"),
             "new" => self.new_document(),
             "dialog" => {
                 use crate::ui::dialogs::Dialog;
@@ -273,6 +297,7 @@ impl PaintApp {
                     "print" => Some(Dialog::print(self)),
                     "about" => Some(Dialog::About),
                     "shortcuts" => Some(Dialog::Shortcuts),
+                    "settings" => Some(Dialog::Settings),
                     "unsaved" => Some(Dialog::Unsaved { after: crate::app::After::New }),
                     _ => None,
                 }

@@ -62,6 +62,9 @@ pub struct Document {
     pub path: Option<PathBuf>,
     /// File size on disk of the last load/save, for the status bar.
     pub file_size: Option<u64>,
+    /// Whether this session has written the file at `path`. False for a picture just opened, so
+    /// the first save can offer to keep the original and save a copy instead.
+    pub saved_here: bool,
     layer_counter: u32,
 }
 
@@ -90,6 +93,7 @@ impl Document {
             monochrome: false,
             path: None,
             file_size: None,
+            saved_here: false,
             layer_counter: 1,
         }
     }

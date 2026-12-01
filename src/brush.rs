@@ -387,7 +387,7 @@ impl Stroke {
             return false;
         }
         let Some((x, y)) = self.last else { return false };
-        self.spray(x, y, dt * 30.0);
+        self.spray(x, y, dt.min(0.1) * 30.0);
         let r = self.size / 2.0 + 2.0;
         self.mark(Rect::new((x - r) as i32, (y - r) as i32, (2.0 * r) as i32 + 2, (2.0 * r) as i32 + 2));
         true

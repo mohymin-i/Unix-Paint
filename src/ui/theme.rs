@@ -107,7 +107,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
 }
 
 /// Fonts: a modern system UI font when available, plus the Phosphor icon fonts.
-pub fn install_fonts(ctx: &egui::Context, ui_font: Option<Vec<u8>>) {
+pub fn install_fonts(ctx: &egui::Context, ui_font: Option<(Vec<u8>, u32)>) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "phosphor".into(),
@@ -121,8 +121,10 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: Option<Vec<u8>>) {
             .tweak(egui::FontTweak { y_offset_factor: 0.08, ..Default::default() })
             .into(),
     );
-    if let Some(bytes) = ui_font {
-        fonts.font_data.insert("system-ui".into(), egui::FontData::from_owned(bytes).into());
+    if let Some((bytes, index)) = ui_font {
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts.font_data.insert("system-ui".into(), data.into());
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "system-ui".into());
     }
     fonts.families.entry(FontFamily::Proportional).or_default().push("phosphor".into());
