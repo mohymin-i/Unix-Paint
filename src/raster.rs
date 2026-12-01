@@ -73,6 +73,17 @@ pub fn full_rect(p: &Pixmap) -> Rect {
 }
 
 /// Copy a region out of a pixmap. Pixels outside the source are transparent.
+/// Make a rectangle of `p` fully transparent.
+pub fn clear_rect(p: &mut Pixmap, r: Rect) {
+    let r = r.clamp_to(p.width(), p.height());
+    let w = p.width() as usize;
+    let px = p.pixels_mut();
+    for y in r.y..r.bottom() {
+        let o = y as usize * w;
+        px[o + r.x as usize..o + r.right() as usize].fill(PremultipliedColorU8::TRANSPARENT);
+    }
+}
+
 pub fn copy_rect(src: &Pixmap, r: Rect) -> Pixmap {
     let mut out = new_pixmap(r.w.max(1) as u32, r.h.max(1) as u32);
     out.draw_pixmap(
@@ -121,20 +132,18 @@ pub fn get_pixel(p: &Pixmap, x: i32, y: i32) -> Option<Rgba> {
     p.pixel(x as u32, y as u32).map(Rgba::from_premul)
 }
 
-/// Scan-line flood fill of the contiguous region matching the seed pixel.
-/// `tolerance` is the max per-channel difference (0 = exact). Returns the bounding box changed.
-pub fn flood_fill(p: &mut Pixmap, sx: i32, sy: i32, color: Rgba, tolerance: u8) -> Option<Rect> {
+/// The contiguous region around (sx, sy) whose pixels match the seed pixel, as a bitmask over
+/// the whole pixmap (row-major, one bit per pixel) and its bounding box. Nothing is written, so
+/// the caller can save just that rectangle for undo before filling. `tolerance` is the largest
+/// per-channel difference that still matches (0 = exact).
+pub fn flood_region(p: &Pixmap, sx: i32, sy: i32, tolerance: u8) -> Option<(Rect, Vec<u64>)> {
     let w = p.width() as i32;
     let h = p.height() as i32;
     if sx < 0 || sy < 0 || sx >= w || sy >= h {
         return None;
     }
-    let fill = color.premul();
-    let px = p.pixels_mut();
+    let px = p.pixels();
     let target = px[(sy * w + sx) as usize];
-    if target == fill {
-        return None;
-    }
     let t = tolerance as i32;
     let matches = |c: PremultipliedColorU8| -> bool {
         if t == 0 {
@@ -145,25 +154,27 @@ pub fn flood_fill(p: &mut Pixmap, sx: i32, sy: i32, color: Rgba, tolerance: u8) 
             && (c.blue() as i32 - target.blue() as i32).abs() <= t
             && (c.alpha() as i32 - target.alpha() as i32).abs() <= t
     };
-    let mut visited = vec![false; (w * h) as usize];
+    let mut mask = vec![0u64; ((w as usize) * (h as usize)).div_ceil(64)];
+    let is_set = |m: &[u64], i: usize| m[i >> 6] & (1 << (i & 63)) != 0;
+    let free = |m: &[u64], i: usize| !is_set(m, i) && matches(px[i]);
     let mut stack = vec![(sx, sy)];
     let (mut minx, mut miny, mut maxx, mut maxy) = (sx, sy, sx, sy);
     while let Some((x, y)) = stack.pop() {
         let row = (y * w) as usize;
-        if visited[row + x as usize] || !matches(px[row + x as usize]) {
+        if !free(&mask, row + x as usize) {
             continue;
         }
         let mut l = x;
-        while l > 0 && !visited[row + (l - 1) as usize] && matches(px[row + (l - 1) as usize]) {
+        while l > 0 && free(&mask, row + (l - 1) as usize) {
             l -= 1;
         }
         let mut r = x;
-        while r < w - 1 && !visited[row + (r + 1) as usize] && matches(px[row + (r + 1) as usize]) {
+        while r < w - 1 && free(&mask, row + (r + 1) as usize) {
             r += 1;
         }
         for i in l..=r {
-            px[row + i as usize] = fill;
-            visited[row + i as usize] = true;
+            let k = row + i as usize;
+            mask[k >> 6] |= 1 << (k & 63);
         }
         minx = minx.min(l);
         maxx = maxx.max(r);
@@ -176,10 +187,10 @@ pub fn flood_fill(p: &mut Pixmap, sx: i32, sy: i32, color: Rgba, tolerance: u8) 
             let nrow = (ny * w) as usize;
             let mut i = l;
             while i <= r {
-                if !visited[nrow + i as usize] && matches(px[nrow + i as usize]) {
+                if free(&mask, nrow + i as usize) {
                     stack.push((i, ny));
                     // skip the rest of this run
-                    while i <= r && matches(px[nrow + i as usize]) {
+                    while i <= r && free(&mask, nrow + i as usize) {
                         i += 1;
                     }
                 }
@@ -187,7 +198,38 @@ pub fn flood_fill(p: &mut Pixmap, sx: i32, sy: i32, color: Rgba, tolerance: u8) 
             }
         }
     }
-    Some(Rect::new(minx, miny, maxx - minx + 1, maxy - miny + 1))
+    Some((Rect::new(minx, miny, maxx - minx + 1, maxy - miny + 1), mask))
+}
+
+/// Paint `color` over the pixels set in a mask from `flood_region`, within `r`.
+pub fn fill_mask(p: &mut Pixmap, mask: &[u64], r: Rect, color: Rgba) {
+    let w = p.width() as usize;
+    let fill = color.premul();
+    let px = p.pixels_mut();
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() {
+            let k = y as usize * w + x as usize;
+            if mask[k >> 6] & (1 << (k & 63)) != 0 {
+                px[k] = fill;
+            }
+        }
+    }
+}
+
+/// Scan-line flood fill of the contiguous region matching the seed pixel.
+/// `tolerance` is the max per-channel difference (0 = exact). Returns the bounding box changed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn flood_fill(p: &mut Pixmap, sx: i32, sy: i32, color: Rgba, tolerance: u8) -> Option<Rect> {
+    let w = p.width() as i32;
+    if sx < 0 || sy < 0 || sx >= w || sy >= p.height() as i32 {
+        return None;
+    }
+    if p.pixels()[(sy * w + sx) as usize] == color.premul() && tolerance == 0 {
+        return None;
+    }
+    let (r, mask) = flood_region(p, sx, sy, tolerance)?;
+    fill_mask(p, &mask, r, color);
+    Some(r)
 }
 
 pub fn flip_h(p: &Pixmap) -> Pixmap {

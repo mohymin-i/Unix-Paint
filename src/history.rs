@@ -1,5 +1,6 @@
-//! Linear undo/redo. Pixel edits store before/after patches of the touched rectangle;
-//! structural edits (resize, rotate, layer ops) store whole-document snapshots.
+//! Linear undo/redo. Pixel edits store one patch of the pixels that changed (whichever state
+//! isn't in the document: the old pixels while undoable, the new ones once undone); structural
+//! edits (resize, rotate, layer ops) store whole-document snapshots that share unchanged layers.
 
 use crate::doc::{DocState, Document};
 use crate::raster::{self, Rect};
@@ -11,7 +12,8 @@ pub const MAX_STEPS: usize = 50;
 const MAX_BYTES: usize = 1536 * 1024 * 1024;
 
 enum Change {
-    Patch { layer: usize, x: i32, y: i32, before: Pixmap, after: Pixmap },
+    /// `pixels` hold the state of the rectangle at (x, y) that the document doesn't have now.
+    Patch { layer: usize, x: i32, y: i32, pixels: Pixmap },
     Doc { before: Box<DocState>, after: Box<DocState> },
 }
 
@@ -28,7 +30,7 @@ struct Step {
 impl Step {
     fn bytes(&self) -> usize {
         match &self.change {
-            Change::Patch { before, after, .. } => before.data().len() + after.data().len(),
+            Change::Patch { pixels, .. } => pixels.data().len(),
             Change::Doc { before, after } => before.byte_size_excluding(None) + after.byte_size_excluding(Some(before)),
         }
     }
@@ -45,8 +47,6 @@ pub struct History {
     next_id: u64,
     /// Label of the last `doc_edit_merging` step, while it may still absorb the next one.
     merge_label: Option<String>,
-    /// Pending "before" captured by `begin_patch`.
-    pending: Option<(usize, Arc<Pixmap>)>,
     pending_doc: Option<Box<DocState>>,
     /// Separate slot for a lifted (floating) selection, which can outlive other edits.
     pending_sel: Option<(usize, Arc<Pixmap>)>,
@@ -61,7 +61,6 @@ impl Default for History {
             saved: Some(None),
             next_id: 1,
             merge_label: None,
-            pending: None,
             pending_doc: None,
             pending_sel: None,
         }
@@ -110,25 +109,28 @@ impl History {
         self.redo.last().map(|s| s.label.as_str())
     }
 
-    /// Snapshot the active layer before a pixel edit whose extent isn't known yet. The layer
-    /// is shared, not copied: the copy happens when (and only if) the edit writes to it.
-    pub fn begin_patch(&mut self, doc: &Document) {
-        self.pending = Some((doc.active, doc.active_layer().pixels.clone()));
-    }
-
-    /// Finish an edit started with `begin_patch`, recording only `rect`. Returns whether a step
-    /// was recorded (nothing is when no pixel changed).
-    pub fn end_patch(&mut self, doc: &Document, label: &str, rect: Rect) -> bool {
-        let Some((layer, full_before)) = self.pending.take() else { return false };
+    /// Make an undoable pixel edit of the active layer that stays within `rect`: only that
+    /// rectangle is copied first (never the whole layer), and only the pixels that really changed
+    /// are kept. Returns whether anything changed (and a step was recorded).
+    pub fn edit_rect(&mut self, doc: &mut Document, label: &str, rect: Rect, f: impl FnOnce(&mut Pixmap)) -> bool {
         let rect = rect.clamp_to(doc.width, doc.height);
-        if rect.is_empty() || layer >= doc.layers.len() || Arc::ptr_eq(&full_before, &doc.layers[layer].pixels) {
+        if rect.is_empty() {
             return false;
         }
-        // Store only the pixels that really changed: selection moves report the whole layer.
-        let Some(rect) = changed_bounds(&full_before, &doc.layers[layer].pixels, rect) else { return false };
-        let before = raster::copy_rect(&full_before, rect);
+        let layer = doc.active;
+        let before = raster::copy_rect(&doc.layers[layer].pixels, rect);
+        f(doc.active_pixels_mut());
+        self.record_patch(doc, label, layer, rect, &before)
+    }
+
+    /// Record that `rect` of `layer` used to hold `before` (rect-sized), keeping only the part
+    /// that differs from the document now.
+    fn record_patch(&mut self, doc: &Document, label: &str, layer: usize, rect: Rect, before: &Pixmap) -> bool {
         let after = raster::copy_rect(&doc.layers[layer].pixels, rect);
-        self.push(Step { id: 0, label: label.into(), change: Change::Patch { layer, x: rect.x, y: rect.y, before, after }, tag: None }, doc);
+        let Some(local) = changed_bounds(before, &after, Rect::new(0, 0, rect.w, rect.h)) else { return false };
+        let pixels = raster::copy_rect(before, local);
+        let (x, y) = (rect.x + local.x, rect.y + local.y);
+        self.push(Step { id: 0, label: label.into(), change: Change::Patch { layer, x, y, pixels }, tag: None }, doc);
         true
     }
 
@@ -144,19 +146,25 @@ impl History {
         self.redo.last()?.tag.as_ref()?.downcast_ref::<T>()
     }
 
+    /// Start a selection move or paste, whose final extent isn't known until it lands. The layer
+    /// is shared, not copied: the copy happens when (and only if) the layer is written to.
     pub fn begin_selection(&mut self, doc: &Document) {
         self.pending_sel = Some((doc.active, doc.active_layer().pixels.clone()));
     }
 
     pub fn end_selection(&mut self, doc: &Document, label: &str) {
-        let saved = self.pending.take();
-        self.pending = self.pending_sel.take();
-        self.end_patch(doc, label, doc.bounds());
-        self.pending = saved;
-    }
-
-    pub fn cancel_patch(&mut self) {
-        self.pending = None;
+        let Some((layer, full_before)) = self.pending_sel.take() else { return };
+        if layer >= doc.layers.len() || Arc::ptr_eq(&full_before, &doc.layers[layer].pixels) {
+            return;
+        }
+        let now = &doc.layers[layer].pixels;
+        if (full_before.width(), full_before.height()) != (now.width(), now.height()) {
+            return;
+        }
+        // Keep only the pixels that really changed.
+        let Some(rect) = changed_bounds(&full_before, now, doc.bounds()) else { return };
+        let pixels = raster::copy_rect(&full_before, rect);
+        self.push(Step { id: 0, label: label.into(), change: Change::Patch { layer, x: rect.x, y: rect.y, pixels }, tag: None }, doc);
     }
 
     pub fn begin_doc(&mut self, doc: &Document) {
@@ -248,8 +256,8 @@ impl History {
     }
 
     pub fn undo(&mut self, doc: &mut Document) -> Option<String> {
-        let s = self.undo.pop()?;
-        apply(doc, &s.change, true);
+        let mut s = self.undo.pop()?;
+        apply(doc, &mut s.change, true);
         let label = s.label.clone();
         self.redo.push(s);
         self.generation += 1;
@@ -258,8 +266,8 @@ impl History {
     }
 
     pub fn redo(&mut self, doc: &mut Document) -> Option<String> {
-        let s = self.redo.pop()?;
-        apply(doc, &s.change, false);
+        let mut s = self.redo.pop()?;
+        apply(doc, &mut s.change, false);
         let label = s.label.clone();
         self.undo.push(s);
         self.generation += 1;
@@ -294,11 +302,15 @@ fn changed_bounds(a: &Pixmap, b: &Pixmap, r: Rect) -> Option<Rect> {
     Some(Rect::new(left as i32, top, (right - left) as i32, bottom - top + 1))
 }
 
-fn apply(doc: &mut Document, c: &Change, undo: bool) {
+fn apply(doc: &mut Document, c: &mut Change, undo: bool) {
     match c {
-        Change::Patch { layer, x, y, before, after } => {
+        Change::Patch { layer, x, y, pixels } => {
+            // Swap: the document gets the stored pixels and the patch keeps what was there.
             if let Some(l) = doc.layers.get_mut(*layer) {
-                raster::put_rect(l.pixels_mut(), if undo { before } else { after }, *x, *y);
+                let r = Rect::new(*x, *y, pixels.width() as i32, pixels.height() as i32);
+                let current = raster::copy_rect(&l.pixels, r);
+                raster::put_rect(l.pixels_mut(), pixels, *x, *y);
+                *pixels = current;
             }
         }
         Change::Doc { before, after } => doc.restore(if undo { (**before).clone() } else { (**after).clone() }),
@@ -319,7 +331,7 @@ mod tests {
         d.layers[0].pixels_mut().pixels_mut()[30 * 100 + 50] = Rgba::rgb(1, 2, 3).premul();
         h.end_selection(&d, "Move selection");
         // Two changed pixels, at (20,10) and (50,30): a 31 x 21 patch, not the whole layer.
-        assert_eq!(h.undo.last().unwrap().bytes(), 2 * 31 * 21 * 4);
+        assert_eq!(h.undo.last().unwrap().bytes(), 31 * 21 * 4);
         h.undo(&mut d);
         assert!(d.layers[0].pixels.pixels().iter().all(|p| p.alpha() == 0));
         h.redo(&mut d);
@@ -330,9 +342,7 @@ mod tests {
     fn patch_undo_redo() {
         let mut d = Document::new(10, 10);
         let mut h = History::default();
-        h.begin_patch(&d);
-        d.active_pixels_mut().pixels_mut()[55] = Rgba::BLACK.premul();
-        h.end_patch(&d, "Pencil", Rect::new(5, 5, 1, 1));
+        h.edit_rect(&mut d, "Pencil", Rect::new(5, 5, 1, 1), |l| l.pixels_mut()[55] = Rgba::BLACK.premul());
         assert!(h.is_dirty());
         assert_eq!(h.undo(&mut d).as_deref(), Some("Pencil"));
         assert_eq!(d.layers[0].pixels.pixels()[55].alpha(), 0);
@@ -357,9 +367,9 @@ mod tests {
         let mut h = History::default();
         h.doc_edit(&mut d, "Hide", |d| d.layers[1].visible = false);
         assert_eq!(h.undo.last().unwrap().bytes(), 2 * 64 * 64 * 4);
-        // An edit that never writes records nothing and copies nothing.
-        h.begin_patch(&d);
-        h.end_patch(&d, "Nothing", d.bounds());
+        // An edit that changes nothing records nothing.
+        let b = d.bounds();
+        assert!(!h.edit_rect(&mut d, "Nothing", b, |_| {}));
         assert_eq!(h.undo.len(), 1);
     }
 
@@ -368,9 +378,7 @@ mod tests {
         let mut d = Document::new(4, 4);
         let mut h = History::default();
         assert!(!h.is_dirty());
-        h.begin_patch(&d);
-        d.active_pixels_mut().pixels_mut()[0] = Rgba::BLACK.premul();
-        h.end_patch(&d, "Pencil", Rect::new(0, 0, 1, 1));
+        h.edit_rect(&mut d, "Pencil", Rect::new(0, 0, 1, 1), |l| l.pixels_mut()[0] = Rgba::BLACK.premul());
         assert!(h.is_dirty());
         h.undo(&mut d);
         assert!(!h.is_dirty());
@@ -392,9 +400,7 @@ mod tests {
         let mut d = Document::new(2, 2);
         let mut h = History::default();
         for i in 0..MAX_STEPS + 1 {
-            h.begin_patch(&d);
-            d.active_pixels_mut().pixels_mut()[0] = Rgba::rgb(i as u8 + 1, 0, 0).premul();
-            h.end_patch(&d, "x", Rect::new(0, 0, 1, 1));
+            h.edit_rect(&mut d, "x", Rect::new(0, 0, 1, 1), |l| l.pixels_mut()[0] = Rgba::rgb(i as u8 + 1, 0, 0).premul());
         }
         while h.undo(&mut d).is_some() {}
         // The picture as opened can't be reached any more, so it must not claim to be saved.
@@ -438,14 +444,47 @@ mod tests {
         let mut d = Document::new(2, 2);
         let mut h = History::default();
         for i in 0..60 {
-            h.begin_patch(&d);
-            d.active_pixels_mut().pixels_mut()[0] = Rgba::rgb(i as u8, 0, 0).premul();
-            h.end_patch(&d, "x", Rect::new(0, 0, 1, 1));
+            h.edit_rect(&mut d, "x", Rect::new(0, 0, 1, 1), |l| l.pixels_mut()[0] = Rgba::rgb(i as u8 + 1, 0, 0).premul());
         }
         let mut n = 0;
         while h.undo(&mut d).is_some() {
             n += 1;
         }
         assert_eq!(n, MAX_STEPS);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::brush::{BrushKind, Stroke};
+    use crate::color::Rgba;
+
+    /// `cargo test --release bench_ -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_click_on_a_big_picture() {
+        let (w, h) = (8000, 8000);
+        let mut d = Document::new(w, h);
+        d.layers[0].pixels_mut().fill(tiny_skia::Color::WHITE);
+        let mut hist = History::default();
+        let t = std::time::Instant::now();
+        let n = 5;
+        let mut buffers = None;
+        for i in 0..n {
+            let mut s = match buffers.take() {
+                Some(b) => Stroke::with_buffers(BrushKind::Pencil, Rgba::BLACK, 3.0, 1.0, b),
+                None => Stroke::new(BrushKind::Pencil, Rgba::BLACK, 3.0, 1.0, w, h),
+            };
+            s.add_point(100.0 + i as f32, 100.0);
+            s.finish();
+            let r = s.bbox;
+            let ink = raster::copy_rect(&s.out, r);
+            hist.edit_rect(&mut d, "Pencil", r, |l| {
+                l.draw_pixmap(r.x, r.y, ink.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None)
+            });
+            buffers = Some(s.into_buffers());
+        }
+        eprintln!("pencil click on {w}x{h}: {:.1} ms each (first one allocates the buffers)", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
     }
 }

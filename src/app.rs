@@ -91,6 +91,8 @@ pub struct PaintApp {
     pub prev_tool: Tool,
     pub zoom: f32,
     pub stroke: Option<ActiveStroke>,
+    /// Canvas-sized buffers from the last stroke, cleared, ready for the next one.
+    pub stroke_buffers: Option<(tiny_skia::Pixmap, tiny_skia::Pixmap)>,
     pub shape: Option<PendingShape>,
     pub selection: Option<Selection>,
     pub text: Option<TextBox>,
@@ -187,6 +189,7 @@ impl PaintApp {
             prev_tool: tool,
             zoom: 1.0,
             stroke: None,
+            stroke_buffers: None,
             shape: None,
             selection: None,
             text: None,
@@ -322,10 +325,11 @@ impl PaintApp {
                 self.invalidate(s.bounds());
                 return;
             }
-            self.history.begin_patch(&self.doc);
-            let r = s.commit(self.doc.active_pixels_mut());
+            let r = s.bounds();
             let label = s.kind.name().to_string();
-            self.history.end_patch(&self.doc, &label, r);
+            self.history.edit_rect(&mut self.doc, &label, r, |layer| {
+                s.commit(layer);
+            });
             self.invalidate(r);
         }
     }
@@ -342,9 +346,9 @@ impl PaintApp {
             let style = self.settings.text.clone();
             let color = self.settings.primary;
             let p = t.render(&mut self.text_engine, &style, color, bg, self.doc.dpi, self.settings.smooth_edges).clone();
-            self.history.begin_patch(&self.doc);
-            raster::draw_over(self.doc.active_pixels_mut(), &p, t.x.round() as i32, t.y.round() as i32, 1.0);
-            if self.history.end_patch(&self.doc, "Draw text", r) {
+            let (x, y) = (t.x.round() as i32, t.y.round() as i32);
+            let drawn = Rect::new(x, y, p.width() as i32, p.height() as i32).union(&r);
+            if self.history.edit_rect(&mut self.doc, "Draw text", drawn, |layer| raster::draw_over(layer, &p, x, y, 1.0)) {
                 // Undoing this step brings the text back as an editable box.
                 self.history.tag_last(Box::new(t.record(&style, color, bg)));
             }
@@ -756,9 +760,7 @@ impl PaintApp {
                 // Content already off the layer: just drop it.
                 self.history.end_selection(&self.doc, "Delete");
             } else {
-                self.history.begin_patch(&self.doc);
-                crate::selection::clear_region(self.doc.active_pixels_mut(), s.src, s.mask.as_ref());
-                self.history.end_patch(&self.doc, "Delete", s.src);
+                self.history.edit_rect(&mut self.doc, "Delete", s.src, |layer| crate::selection::clear_region(layer, s.src, s.mask.as_ref()));
             }
             self.invalidate(s.dest.union(&s.src).inflate(2));
         }

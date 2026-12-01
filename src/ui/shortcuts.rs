@@ -130,8 +130,9 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
         app.delete_selection();
     } else if sc(ctx, Modifiers::NONE, Key::Escape) {
         if app.stroke.is_some() {
-            app.stroke = None;
-            app.history.cancel_patch();
+            if let Some(s) = app.stroke.take() {
+                app.stroke_buffers = Some(s.stroke.into_buffers());
+            }
             app.invalidate_all();
         } else if let Some(s) = app.shape.as_mut() {
             if s.kind == crate::shapes::ShapeKind::Polygon && !s.closed {

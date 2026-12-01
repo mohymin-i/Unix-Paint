@@ -835,7 +835,13 @@ fn on_press(app: &mut PaintApp, p: Pos2, b: egui::PointerButton, mods: egui::Mod
             };
             let size = app.settings.size(kind);
             let opacity = if kind == BrushKind::Eraser { 1.0 } else { app.settings.opacity(kind) };
-            let mut s = Stroke::new(kind, color, size, opacity, app.doc.width, app.doc.height).smooth(app.settings.smooth_edges);
+            let (w, h) = (app.doc.width, app.doc.height);
+            let buffers = app.stroke_buffers.take().filter(|(c, _)| (c.width(), c.height()) == (w, h));
+            let mut s = match buffers {
+                Some(b) => Stroke::with_buffers(kind, color, size, opacity, b),
+                None => Stroke::new(kind, color, size, opacity, w, h),
+            }
+            .smooth(app.settings.smooth_edges);
             if kind == BrushKind::Eraser {
                 s.color = app.settings.secondary;
                 if b == egui::PointerButton::Secondary {
@@ -847,19 +853,16 @@ fn on_press(app: &mut PaintApp, p: Pos2, b: egui::PointerButton, mods: egui::Mod
                 }
             }
             s.add_point(d.0, d.1);
-            app.history.begin_patch(&app.doc);
             app.stroke = Some(ActiveStroke { stroke: s, last_tick: Instant::now() });
         }
         Tool::Fill => {
             let (x, y) = (d.0.floor() as i32, d.1.floor() as i32);
-            app.history.begin_patch(&app.doc);
             let tolerance = app.settings.fill_tolerance_channels();
-            match raster::flood_fill(app.doc.active_pixels_mut(), x, y, color, tolerance) {
-                Some(r) => {
-                    app.history.end_patch(&app.doc, "Fill", r);
+            // Find the region first, so undo only has to keep that rectangle.
+            if let Some((r, mask)) = raster::flood_region(&app.doc.active_layer().pixels, x, y, tolerance) {
+                if app.history.edit_rect(&mut app.doc, "Fill", r, |layer| raster::fill_mask(layer, &mask, r, color)) {
                     app.invalidate(r);
                 }
-                None => app.history.cancel_patch(),
             }
             app.canvas.drag = Some(Drag::None);
         }
@@ -1073,13 +1076,15 @@ fn on_release(app: &mut PaintApp, p: Pos2, _mods: egui::Modifiers) {
             blend_mode: if s.stroke.is_eraser() { tiny_skia::BlendMode::DestinationOut } else { tiny_skia::BlendMode::SourceOver },
             ..Default::default()
         };
-        if !r.is_empty() {
-            // Only the touched rectangle is blended, not the whole canvas.
-            let ink = raster::copy_rect(&s.stroke.out, r);
-            app.doc.active_pixels_mut().draw_pixmap(r.x, r.y, ink.as_ref(), &paint, tiny_skia::Transform::identity(), None);
-        }
         let label = app.tool.name(&app.settings);
-        app.history.end_patch(&app.doc, &label, r);
+        if !r.is_empty() {
+            // Only the touched rectangle is blended (and saved for undo), not the whole canvas.
+            let ink = raster::copy_rect(&s.stroke.out, r);
+            app.history.edit_rect(&mut app.doc, &label, r, |layer| {
+                layer.draw_pixmap(r.x, r.y, ink.as_ref(), &paint, tiny_skia::Transform::identity(), None);
+            });
+        }
+        app.stroke_buffers = Some(s.stroke.into_buffers());
         app.invalidate(r);
         app.canvas.drag = None;
         return;

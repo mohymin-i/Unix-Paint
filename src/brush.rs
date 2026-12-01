@@ -242,6 +242,12 @@ pub struct Stroke {
 
 impl Stroke {
     pub fn new(kind: BrushKind, color: Rgba, size: f32, opacity: f32, w: u32, h: u32) -> Self {
+        Self::with_buffers(kind, color, size, opacity, (raster::new_pixmap(w, h), raster::new_pixmap(w, h)))
+    }
+
+    /// Start a stroke on buffers left by an earlier one (see `into_buffers`): both must be
+    /// fully transparent. Saves allocating and clearing two canvas-sized pixmaps per stroke.
+    pub fn with_buffers(kind: BrushKind, color: Rgba, size: f32, opacity: f32, (cov, out): (Pixmap, Pixmap)) -> Self {
         let mut rng = Rng::new(0x9E3779B97F4A7C15 ^ (size.to_bits() as u64) << 7);
         let n = ((size / 1.5).ceil() as usize).clamp(4, 96);
         let bristles = (0..n).map(|_| 0.35 + 0.65 * rng.next_f32()).collect();
@@ -250,8 +256,8 @@ impl Stroke {
             color,
             size,
             opacity,
-            cov: raster::new_pixmap(w, h),
-            out: raster::new_pixmap(w, h),
+            cov,
+            out,
             bbox: Rect::new(0, 0, 0, 0),
             last: None,
             rng,
@@ -261,6 +267,14 @@ impl Stroke {
             erase: kind == BrushKind::Eraser,
             replace: None,
         }
+    }
+
+    /// Hand back the stroke's buffers, cleared, for the next stroke.
+    pub fn into_buffers(mut self) -> (Pixmap, Pixmap) {
+        let r = self.bbox.union(&self.dirty).inflate(4).clamp_to(self.cov.width(), self.cov.height());
+        raster::clear_rect(&mut self.cov, r);
+        raster::clear_rect(&mut self.out, r);
+        (self.cov, self.out)
     }
 
     /// Paint only where `layer` has exactly the colour `from` (the stroke's own colour replaces it).
@@ -708,6 +722,16 @@ mod tests {
         s.finish();
         assert_eq!(raster::get_pixel(&s.out, 5, 5), Some(Rgba::rgb(0, 255, 0)));
         assert_eq!(raster::get_pixel(&s.out, 15, 5).unwrap().a, 0); // white stays white
+    }
+
+    #[test]
+    fn reused_buffers_start_clean() {
+        let mut s = Stroke::new(BrushKind::Watercolor, Rgba::BLACK, 40.0, 1.0, 80, 80);
+        s.add_point(10.0, 10.0);
+        s.add_point(70.0, 60.0);
+        s.finish();
+        let (cov, out) = s.into_buffers();
+        assert!(cov.pixels().iter().chain(out.pixels()).all(|p| p.alpha() == 0));
     }
 
     #[test]
