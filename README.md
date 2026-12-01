@@ -70,7 +70,11 @@ cargo build --release
 - **macOS** (11 or later, Apple silicon or Intel): install the Xcode command line tools
   (`xcode-select --install`) and Rust, then run `packaging/macos-dmg.sh`. It builds an ad-hoc
   signed `target/Paint.app` and wraps it in `target/Paint-<version>.dmg`: open the disk image and
-  drag Paint onto Applications. To remove it again, quit Paint and double-click
+  drag Paint onto Applications. The app is built for the build Mac's chip: one built on Apple
+  silicon runs on every Apple silicon Mac (M1 or later) with macOS 11 or later, but not on Intel.
+  It has no Developer ID signature, so when the disk image is downloaded or AirDropped to another
+  Mac, macOS blocks the first launch: allow it once under System Settings > Privacy & Security >
+  Open Anyway. To remove it again, quit Paint and double-click
   *Uninstall Paint.command* on the disk image, or run
   `sh /Applications/Paint.app/Contents/Resources/uninstall.sh` (`--dry-run` lists what it would
   remove). It deletes the app, its settings and crash-recovery copies

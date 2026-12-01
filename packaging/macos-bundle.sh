@@ -81,6 +81,6 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null
 # Ad-hoc sign the whole bundle so Gatekeeper and Launch Services accept it on this Mac.
 # (Distributing to other Macs needs a Developer ID signature and notarisation instead.)
 if command -v codesign >/dev/null; then
-  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "warning: codesign failed; the app may need right-click > Open the first time." >&2
+  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "warning: codesign failed; macOS may refuse to open the app." >&2
 fi
 echo "Built $APP"
