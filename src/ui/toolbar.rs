@@ -509,6 +509,7 @@ fn size_group(app: &mut PaintApp, ui: &mut Ui) {
         let pal = app.palette;
         let kind = app.tool.size_kind(&app.settings);
         let shape_mode = app.tool == Tool::Shape || app.shape.is_some();
+        let fill_mode = app.tool == Tool::Fill;
         let (cur, lo, hi) = match kind {
             Some(k) => {
                 let (lo, hi) = k.size_range();
@@ -516,7 +517,7 @@ fn size_group(app: &mut PaintApp, ui: &mut Ui) {
             }
             None => (app.settings.shape_size, 1.0, 50.0),
         };
-        let enabled = kind.is_some() || shape_mode;
+        let enabled = kind.is_some() || shape_mode || fill_mode;
         let resp = drop_button(ui, vec2(BIG, 62.0), false, "Size", |p, r| {
             let col = if enabled { pal.text } else { pal.text_dim.gamma_multiply(0.5) };
             for (i, w) in [1.0f32, 2.5, 4.0, 6.0].iter().enumerate() {
@@ -529,6 +530,18 @@ fn size_group(app: &mut PaintApp, ui: &mut Ui) {
         }
         egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(240.0);
+            if fill_mode {
+                // The fill bucket has no size; this is where its tolerance lives.
+                ui.label(egui::RichText::new("Fill tolerance").small().color(pal.text_dim));
+                let mut t = app.settings.fill_tolerance as f32;
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut t, 0.0..=100.0).show_value(false));
+                    ui.add(egui::DragValue::new(&mut t).range(0.0..=100.0).suffix(" %"));
+                });
+                app.settings.fill_tolerance = t.round().clamp(0.0, 100.0) as u8;
+                ui.label(egui::RichText::new("0 % fills only the exact colour. Raise it to also fill similar colours, such as soft edges.").small().color(pal.text_dim));
+                return;
+            }
             ui.label(egui::RichText::new("Size").small().color(pal.text_dim));
             let mut v = cur;
             ui.horizontal(|ui| {

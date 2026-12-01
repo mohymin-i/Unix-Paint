@@ -49,6 +49,8 @@ pub struct ResizeState {
     pub keep: bool,
     pub skew_h: f32,
     pub skew_v: f32,
+    /// Interpolate (smooth) instead of repeating/dropping pixels. Starts from the setting.
+    pub smooth: bool,
     base: (f32, f32),
 }
 
@@ -90,7 +92,7 @@ impl Dialog {
             Some(s) => (s.dest.w as f32, s.dest.h as f32),
             None => (app.doc.width as f32, app.doc.height as f32),
         };
-        Dialog::Resize(ResizeState { by_percent: true, w: 100.0, h: 100.0, keep: true, skew_h: 0.0, skew_v: 0.0, base })
+        Dialog::Resize(ResizeState { by_percent: true, w: 100.0, h: 100.0, keep: true, skew_h: 0.0, skew_v: 0.0, smooth: app.settings.smooth_resize, base })
     }
 
     pub fn edit_colors(app: &PaintApp, secondary: bool) -> Dialog {
@@ -358,6 +360,8 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                     }
                 });
                 ui.checkbox(&mut r.keep, "Maintain aspect ratio");
+                ui.checkbox(&mut r.smooth, "Smooth (blend pixels)")
+                    .on_hover_text("Off keeps hard edges and exact colours, best for pixel art and screenshots.");
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Skew (degrees)").strong());
                 egui::Grid::new("skew").spacing(vec2(12.0, 8.0)).show(ui, |ui| {
@@ -372,7 +376,7 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 if ok {
                     keep = false;
                     let (w, h) = if r.by_percent { (r.base.0 * r.w / 100.0, r.base.1 * r.h / 100.0) } else { (r.w, r.h) };
-                    app.resize_image(w.round().max(1.0) as u32, h.round().max(1.0) as u32, r.skew_h, r.skew_v);
+                    app.resize_image(w.round().max(1.0) as u32, h.round().max(1.0) as u32, r.skew_h, r.skew_v, r.smooth);
                 } else if cancel {
                     keep = false;
                 }
@@ -609,6 +613,18 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 ui.checkbox(&mut app.settings.ask_before_saving, "Ask before saving an opened picture");
                 ui.label(egui::RichText::new("Offers the choice between saving a copy and replacing the original.").small().color(pal.text_dim));
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Drawing").strong());
+                if ui.checkbox(&mut app.settings.smooth_edges, "Smooth edges (anti-aliasing)").changed() {
+                    if let Some(s) = app.shape.as_mut() {
+                        s.params.smooth = app.settings.smooth_edges;
+                    }
+                    app.invalidate_all();
+                }
+                ui.label(egui::RichText::new("Brush, calligraphy, marker, shapes and text get soft edges. Off draws hard edges like classic Paint, so the fill bucket leaves no halo.").small().color(pal.text_dim));
+                ui.add_space(4.0);
+                ui.checkbox(&mut app.settings.smooth_resize, "Smooth resizing and rotation");
+                ui.label(egui::RichText::new("Blends pixels when resizing, stretching, skewing or rotating by an angle. Off keeps pixel art and screenshots sharp.").small().color(pal.text_dim));
                 ui.add_space(10.0);
                 ui.label(egui::RichText::new("Appearance").strong());
                 ui.horizontal(|ui| {

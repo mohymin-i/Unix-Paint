@@ -249,6 +249,7 @@ impl PaintApp {
             size: self.settings.shape_size,
             outline_color: self.settings.primary,
             fill_color: self.settings.secondary,
+            smooth: self.settings.smooth_edges,
         }
     }
 
@@ -300,7 +301,7 @@ impl PaintApp {
             }
             let bg = self.settings.text.fill_background.then_some(self.settings.secondary);
             let style = self.settings.text.clone();
-            let p = t.render(&mut self.text_engine, &style, self.settings.primary, bg, self.doc.dpi).clone();
+            let p = t.render(&mut self.text_engine, &style, self.settings.primary, bg, self.doc.dpi, self.settings.smooth_edges).clone();
             self.history.begin_patch(&self.doc);
             raster::draw_over(self.doc.active_pixels_mut(), &p, t.x.round() as i32, t.y.round() as i32, 1.0);
             self.history.end_patch(&self.doc, "Draw text", r);
@@ -777,7 +778,8 @@ impl PaintApp {
             let quarters = (q / 90.0).round() as u32;
             self.image_op("Rotate", move |p| raster::rotate_quarter(p, quarters));
         } else {
-            self.image_op("Rotate", move |p| raster::rotate_any(p, q));
+            let smooth = self.settings.smooth_resize;
+            self.image_op("Rotate", move |p| raster::rotate_any(p, q, smooth));
         }
     }
 
@@ -797,7 +799,9 @@ impl PaintApp {
         });
     }
 
-    pub fn resize_image(&mut self, w: u32, h: u32, skew_h: f32, skew_v: f32) {
+    /// Resize and/or skew the selection, or the whole picture. `smooth` interpolates; otherwise
+    /// pixels are repeated or dropped (nearest-neighbour), keeping hard edges and exact colours.
+    pub fn resize_image(&mut self, w: u32, h: u32, skew_h: f32, skew_v: f32, smooth: bool) {
         let (w, h) = (w.clamp(1, crate::doc::MAX_DIM), h.clamp(1, crate::doc::MAX_DIM));
         let (sw, sh) = raster::skewed_size(w, h, skew_h, skew_v);
         if sw.max(sh) > crate::doc::MAX_DIM as f32 {
@@ -810,8 +814,8 @@ impl PaintApp {
                 let before = s.dest;
                 s.action = if skew_h != 0.0 || skew_v != 0.0 { "Skew" } else { "Resize" };
                 s.map_content(|p| {
-                    let r = raster::resize(p, w, h);
-                    if skew_h != 0.0 || skew_v != 0.0 { raster::skew(&r, skew_h, skew_v) } else { r }
+                    let r = raster::resize_with(p, w, h, smooth);
+                    if skew_h != 0.0 || skew_v != 0.0 { raster::skew(&r, skew_h, skew_v, smooth) } else { r }
                 });
                 let after = s.dest;
                 self.invalidate(before.union(&after).inflate(2));
@@ -824,8 +828,8 @@ impl PaintApp {
         let label = if skew_h != 0.0 || skew_v != 0.0 { "Skew" } else { "Resize" };
         self.history.doc_edit(&mut self.doc, label, |d| {
             d.transform_all(|p| {
-                let r = raster::resize(p, w, h);
-                if skew_h != 0.0 || skew_v != 0.0 { raster::skew(&r, skew_h, skew_v) } else { r }
+                let r = raster::resize_with(p, w, h, smooth);
+                if skew_h != 0.0 || skew_v != 0.0 { raster::skew(&r, skew_h, skew_v, smooth) } else { r }
             })
         });
         self.invalidate_all();
@@ -1052,7 +1056,7 @@ impl PaintApp {
             if let Some(t) = self.text.as_mut() {
                 let bg = self.settings.text.fill_background.then_some(self.settings.secondary);
                 let (x, y) = (t.x.round() as i32, t.y.round() as i32);
-                let px = t.render(&mut self.text_engine, &self.settings.text, self.settings.primary, bg, self.doc.dpi);
+                let px = t.render(&mut self.text_engine, &self.settings.text, self.settings.primary, bg, self.doc.dpi, self.settings.smooth_edges);
                 ovs.push(Overlay { pixmap: px, x, y, opacity: 1.0, erase: false, transform: None });
             }
             let opts = TextureOptions {

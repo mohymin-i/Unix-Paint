@@ -78,6 +78,14 @@ pub struct Settings {
     /// Files this app wrote, with their modification time then. Reopening one that hasn't changed
     /// since saves in place again instead of offering to keep "the original".
     pub saved_files: Vec<SavedFile>,
+    /// Anti-aliased edges for the brush, calligraphy, marker, solid shapes and text. Off by
+    /// default: classic Paint draws hard edges, which also keeps the fill bucket halo-free.
+    pub smooth_edges: bool,
+    /// Smooth (interpolated) resizing, stretching, skewing and free rotation. Off by default:
+    /// nearest-neighbour keeps pixel art and screenshots crisp, as classic Paint did.
+    pub smooth_resize: bool,
+    /// Fill bucket tolerance in percent (0 = only the exact colour).
+    pub fill_tolerance: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,6 +137,9 @@ impl Default for Settings {
             save_edits_as_copy: true,
             ask_before_saving: true,
             saved_files: Vec::new(),
+            smooth_edges: false,
+            smooth_resize: false,
+            fill_tolerance: 0,
         }
     }
 }
@@ -187,6 +198,12 @@ impl Settings {
         self.custom_colors.truncate(10);
         self.recent.truncate(10);
         self.saved_files.truncate(MAX_SAVED_FILES);
+        self.fill_tolerance = self.fill_tolerance.min(100);
+    }
+
+    /// Fill tolerance as the largest per-channel difference that still counts as a match.
+    pub fn fill_tolerance_channels(&self) -> u8 {
+        (self.fill_tolerance.min(100) as u32 * 255 / 100) as u8
     }
 
     pub fn save(&self) {

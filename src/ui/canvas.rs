@@ -850,7 +850,7 @@ fn on_press(app: &mut PaintApp, p: Pos2, b: egui::PointerButton, mods: egui::Mod
             };
             let size = app.settings.size(kind);
             let opacity = if kind == BrushKind::Eraser { 1.0 } else { app.settings.opacity(kind) };
-            let mut s = Stroke::new(kind, color, size, opacity, app.doc.width, app.doc.height);
+            let mut s = Stroke::new(kind, color, size, opacity, app.doc.width, app.doc.height).smooth(app.settings.smooth_edges);
             s.add_point(d.0, d.1);
             app.history.begin_patch(&app.doc);
             app.stroke = Some(ActiveStroke { stroke: s, last_tick: Instant::now() });
@@ -858,7 +858,8 @@ fn on_press(app: &mut PaintApp, p: Pos2, b: egui::PointerButton, mods: egui::Mod
         Tool::Fill => {
             let (x, y) = (d.0.floor() as i32, d.1.floor() as i32);
             app.history.begin_patch(&app.doc);
-            match raster::flood_fill(app.doc.active_pixels_mut(), x, y, color, 0) {
+            let tolerance = app.settings.fill_tolerance_channels();
+            match raster::flood_fill(app.doc.active_pixels_mut(), x, y, color, tolerance) {
                 Some(r) => {
                     app.history.end_patch(&app.doc, "Fill", r);
                     app.invalidate(r);
@@ -1115,7 +1116,11 @@ fn on_release(app: &mut PaintApp, p: Pos2, _mods: egui::Modifiers) {
         Some(Drag::ResizeSel { .. }) => {
             if let Some(s) = app.selection.as_mut() {
                 let before = s.dest.union(&s.src);
-                s.resample_to_dest();
+                // Nearest-neighbour (the preview while dragging) is already the final result
+                // unless smooth resizing is turned on in Settings.
+                if app.settings.smooth_resize {
+                    s.resample_to_dest();
+                }
                 let r = before.union(&s.dest.union(&s.src)).inflate(2);
                 app.invalidate(r);
             }

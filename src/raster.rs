@@ -239,7 +239,8 @@ pub fn rotate_quarter(p: &Pixmap, quarters: u32) -> Pixmap {
 }
 
 /// Rotate by an arbitrary angle (degrees, clockwise), expanding the canvas; new area transparent.
-pub fn rotate_any(p: &Pixmap, degrees: f32) -> Pixmap {
+/// `smooth` interpolates (bicubic); otherwise every pixel keeps an exact source colour.
+pub fn rotate_any(p: &Pixmap, degrees: f32, smooth: bool) -> Pixmap {
     let d = degrees.rem_euclid(360.0);
     for (a, q) in [(0.0, 0), (90.0, 1), (180.0, 2), (270.0, 3)] {
         if (d - a).abs() < 1e-4 {
@@ -255,15 +256,14 @@ pub fn rotate_any(p: &Pixmap, degrees: f32) -> Pixmap {
     let t = Transform::from_translate(nw / 2.0, nh / 2.0)
         .pre_rotate(d)
         .pre_translate(-w / 2.0, -h / 2.0);
-    out.draw_pixmap(
-        0,
-        0,
-        p.as_ref(),
-        &PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() },
-        t,
-        None,
-    );
+    let quality = if smooth { FilterQuality::Bicubic } else { FilterQuality::Nearest };
+    out.draw_pixmap(0, 0, p.as_ref(), &PixmapPaint { quality, ..Default::default() }, t, None);
     out
+}
+
+/// Resize with the chosen resampling: smooth (area-average / bicubic) or nearest-neighbour.
+pub fn resize_with(p: &Pixmap, nw: u32, nh: u32, smooth: bool) -> Pixmap {
+    if smooth { resize(p, nw, nh) } else { resize_nearest(p, nw, nh) }
 }
 
 pub fn resize(p: &Pixmap, nw: u32, nh: u32) -> Pixmap {
@@ -326,7 +326,7 @@ pub fn skewed_size(w: u32, h: u32, h_deg: f32, v_deg: f32) -> (f32, f32) {
     ((w + (h * kx).abs()).ceil().max(1.0), (h + (w * ky).abs()).ceil().max(1.0))
 }
 
-pub fn skew(p: &Pixmap, h_deg: f32, v_deg: f32) -> Pixmap {
+pub fn skew(p: &Pixmap, h_deg: f32, v_deg: f32, smooth: bool) -> Pixmap {
     let (w, h) = (p.width() as f32, p.height() as f32);
     let kx = h_deg.to_radians().tan();
     let ky = v_deg.to_radians().tan();
@@ -335,14 +335,8 @@ pub fn skew(p: &Pixmap, h_deg: f32, v_deg: f32) -> Pixmap {
     let oy = if ky < 0.0 { -w * ky } else { 0.0 };
     let mut out = new_pixmap(nw as u32, nh as u32);
     let t = Transform::from_row(1.0, ky, kx, 1.0, ox, oy);
-    out.draw_pixmap(
-        0,
-        0,
-        p.as_ref(),
-        &PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() },
-        t,
-        None,
-    );
+    let quality = if smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest };
+    out.draw_pixmap(0, 0, p.as_ref(), &PixmapPaint { quality, ..Default::default() }, t, None);
     out
 }
 
@@ -434,6 +428,47 @@ mod tests {
         let mut q = filled(8, 8, Rgba::WHITE);
         put_rect(&mut q, &c, 2, 2);
         assert_eq!(q.data(), p.data());
+    }
+
+    /// A small "pixel art" picture with a few distinct colours and transparency.
+    fn sprite() -> Pixmap {
+        let mut p = new_pixmap(5, 4);
+        let cols = [Rgba::rgb(255, 0, 0), Rgba::rgb(0, 128, 255), Rgba::rgb(20, 200, 40)];
+        for (i, px) in p.pixels_mut().iter_mut().enumerate() {
+            if i % 4 != 3 {
+                *px = cols[i % 3].premul();
+            }
+        }
+        p
+    }
+
+    fn colours(p: &Pixmap) -> std::collections::HashSet<[u8; 4]> {
+        p.pixels().iter().map(|c| [c.red(), c.green(), c.blue(), c.alpha()]).collect()
+    }
+
+    #[test]
+    fn crisp_transforms_only_reuse_existing_colours() {
+        let src = sprite();
+        let allowed = colours(&src);
+        let up = resize_with(&src, 15, 12, false);
+        assert!(colours(&up).is_subset(&allowed));
+        // 3x nearest upscale: every source pixel becomes an exact 3x3 block.
+        assert_eq!(get_pixel(&up, 4, 7), get_pixel(&src, 1, 2));
+        assert!(colours(&rotate_any(&src, 30.0, false)).is_subset(&allowed));
+        assert!(colours(&skew(&src, 20.0, 0.0, false)).is_subset(&allowed));
+        // Smooth resizing blends neighbours into new colours.
+        assert!(!colours(&resize_with(&src, 15, 12, true)).is_subset(&allowed));
+    }
+
+    #[test]
+    fn flips_and_quarter_turns_are_lossless() {
+        let src = sprite();
+        assert_eq!(flip_h(&flip_h(&src)).data(), src.data());
+        assert_eq!(flip_v(&flip_v(&src)).data(), src.data());
+        assert_eq!(rotate_quarter(&rotate_quarter(&src, 1), 3).data(), src.data());
+        assert_eq!(rotate_any(&src, 180.0, true).data(), rotate_quarter(&src, 2).data());
+        // Through the clipboard representation (straight RGBA) and back.
+        assert_eq!(from_image(&to_image(&src)).data(), src.data());
     }
 
     #[test]

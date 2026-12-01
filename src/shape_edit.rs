@@ -15,6 +15,8 @@ pub struct ShapeParams {
     pub size: f32,
     pub outline_color: Rgba,
     pub fill_color: Rgba,
+    /// Anti-aliased edges for solid outlines and fills (Settings → Smooth edges).
+    pub smooth: bool,
 }
 
 pub struct PendingShape {
@@ -142,13 +144,13 @@ impl PendingShape {
         if let Some(path) = &local {
             let p = &self.params;
             if self.kind.is_closed() && (self.kind != ShapeKind::Polygon || self.closed) && p.fill != Media::None {
-                let mut s = Stroke::new(fill_brush(p.fill), p.fill_color, p.size, 1.0, w, h);
+                let mut s = Stroke::new(fill_brush(p.fill), p.fill_color, p.size, 1.0, w, h).smooth(p.smooth);
                 s.fill_path(path);
                 s.finish();
                 fill = Some(s);
             }
             if p.outline != Media::None {
-                let mut s = Stroke::new(p.outline.brush(), p.outline_color, p.size, 1.0, w, h);
+                let mut s = Stroke::new(p.outline.brush(), p.outline_color, p.size, 1.0, w, h).smooth(p.smooth);
                 if p.outline == Media::Solid {
                     let join = if matches!(self.kind, ShapeKind::Rectangle | ShapeKind::Polygon | ShapeKind::Triangle | ShapeKind::RightTriangle | ShapeKind::Diamond | ShapeKind::Pentagon | ShapeKind::Hexagon | ShapeKind::Lightning) {
                         LineJoin::Miter
@@ -203,7 +205,7 @@ mod tests {
     use super::*;
 
     fn params() -> ShapeParams {
-        ShapeParams { outline: Media::Solid, fill: Media::Solid, size: 3.0, outline_color: Rgba::BLACK, fill_color: Rgba::rgb(255, 0, 0) }
+        ShapeParams { outline: Media::Solid, fill: Media::Solid, size: 3.0, outline_color: Rgba::BLACK, fill_color: Rgba::rgb(255, 0, 0), smooth: true }
     }
 
     #[test]
@@ -215,6 +217,43 @@ mod tests {
         assert_eq!(raster::get_pixel(&layer, 25, 25), Some(Rgba::rgb(255, 0, 0)));
         assert_eq!(raster::get_pixel(&layer, 10, 25), Some(Rgba::BLACK));
         assert_eq!(raster::get_pixel(&layer, 2, 2).unwrap().a, 0);
+    }
+
+    #[test]
+    fn crisp_shapes_have_no_partial_pixels() {
+        for k in [ShapeKind::Oval, ShapeKind::Line, ShapeKind::FivePointStar, ShapeKind::Heart] {
+            let mut p = params();
+            p.smooth = false;
+            let mut s = PendingShape::new(k, (5.0, 7.0), p.clone());
+            s.pts[1] = (61.3, 52.7);
+            let mut layer = raster::new_pixmap(70, 70);
+            s.commit(&mut layer);
+            assert!(layer.pixels().iter().all(|c| c.alpha() == 0 || c.alpha() == 255), "{k:?} has soft edges");
+            // With smoothing on, the same shape has anti-aliased edge pixels.
+            p.smooth = true;
+            let mut s = PendingShape::new(k, (5.0, 7.0), p);
+            s.pts[1] = (61.3, 52.7);
+            let mut layer = raster::new_pixmap(70, 70);
+            s.commit(&mut layer);
+            assert!(layer.pixels().iter().any(|c| c.alpha() > 0 && c.alpha() < 255), "{k:?} smooth");
+        }
+    }
+
+    #[test]
+    fn filling_a_crisp_shape_leaves_no_halo() {
+        let mut p = params();
+        p.smooth = false;
+        p.fill = Media::None;
+        let mut s = PendingShape::new(ShapeKind::Oval, (4.0, 6.0), p);
+        s.pts[1] = (57.5, 49.5);
+        let mut layer = raster::filled(64, 56, Rgba::WHITE);
+        s.commit(&mut layer);
+        raster::flood_fill(&mut layer, 30, 28, Rgba::rgb(255, 0, 0), 0).unwrap();
+        // Every pixel is outline black, the fill red, or untouched white: no grey fringe.
+        for c in layer.pixels() {
+            let c = Rgba::from_premul(*c);
+            assert!([Rgba::BLACK, Rgba::rgb(255, 0, 0), Rgba::WHITE].contains(&c), "{c:?}");
+        }
     }
 
     #[test]

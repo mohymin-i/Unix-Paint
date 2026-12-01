@@ -230,6 +230,9 @@ pub struct Stroke {
     bristles: Vec<f32>,
     /// Pending dirty rectangle to refinish.
     dirty: Rect,
+    /// Soft (anti-aliased) edges for the round brush, calligraphy, marker and solid shape media.
+    /// The pencil, eraser and airbrush are always hard-edged; textured media are always soft.
+    pub anti_alias: bool,
 }
 
 impl Stroke {
@@ -249,7 +252,14 @@ impl Stroke {
             rng,
             bristles,
             dirty: Rect::new(0, 0, 0, 0),
+            anti_alias: true,
         }
+    }
+
+    /// Builder form of setting `anti_alias`.
+    pub fn smooth(mut self, on: bool) -> Self {
+        self.anti_alias = on;
+        self
     }
 
     pub fn is_eraser(&self) -> bool {
@@ -257,7 +267,11 @@ impl Stroke {
     }
 
     fn aliased(&self) -> bool {
-        matches!(self.kind, BrushKind::Pencil | BrushKind::Eraser | BrushKind::Airbrush)
+        match self.kind {
+            BrushKind::Pencil | BrushKind::Eraser | BrushKind::Airbrush => true,
+            BrushKind::Brush | BrushKind::Calligraphy45 | BrushKind::Calligraphy135 | BrushKind::Marker => !self.anti_alias,
+            _ => false,
+        }
     }
 
     fn mark(&mut self, r: Rect) {
@@ -475,6 +489,7 @@ impl Stroke {
             None
         };
         let c = self.color;
+        let hard = self.aliased();
         let cov = self.cov.pixels();
         let out = self.out.pixels_mut();
         for y in r.y..r.bottom() {
@@ -487,8 +502,8 @@ impl Stroke {
                 }
                 let (alpha, shade) = match self.kind {
                     BrushKind::Pencil | BrushKind::Eraser | BrushKind::Airbrush => (if k >= 0.5 { 1.0 } else { 0.0 }, 1.0),
-                    BrushKind::Brush | BrushKind::Calligraphy45 | BrushKind::Calligraphy135 => (k, 1.0),
-                    BrushKind::Marker => (k * 0.62, 1.0),
+                    BrushKind::Brush | BrushKind::Calligraphy45 | BrushKind::Calligraphy135 => (if hard { step(k) } else { k }, 1.0),
+                    BrushKind::Marker => ((if hard { step(k) } else { k }) * 0.62, 1.0),
                     BrushKind::Crayon => {
                         let g = tex(&t.coarse, x, y) * 0.6 + tex(&t.fine, x, y) * 0.4;
                         let a = smoothstep(0.30, 0.55, g);
@@ -523,6 +538,12 @@ impl Stroke {
         }
         Some(r)
     }
+}
+
+/// Hard edge: a pixel is either covered or not.
+#[inline]
+fn step(k: f32) -> f32 {
+    if k >= 0.5 { 1.0 } else { 0.0 }
 }
 
 #[inline]

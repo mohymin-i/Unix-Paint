@@ -67,7 +67,7 @@ pub struct TextBox {
     pub preedit: String,
     buffer: Option<Buffer>,
     /// Cache key for the rendered pixmap.
-    rendered: Option<(String, TextStyle, Rgba, Option<Rgba>, f32, Pixmap)>,
+    rendered: Option<(String, TextStyle, Rgba, Option<Rgba>, f32, bool, Pixmap)>,
 }
 
 pub fn pt_to_px(pt: f32, dpi: f32) -> f32 {
@@ -261,7 +261,8 @@ impl TextBox {
         self.set_caret(p, extend);
     }
 
-    /// Render text (and optional background fill) into a box-sized pixmap.
+    /// Render text (and optional background fill) into a box-sized pixmap. Without `smooth`,
+    /// glyph edges are hard (each pixel fully inked or not), like classic Paint's text.
     pub fn render(
         &mut self,
         eng: &mut TextEngine,
@@ -269,10 +270,11 @@ impl TextBox {
         color: Rgba,
         background: Option<Rgba>,
         dpi: f32,
+        smooth: bool,
     ) -> &Pixmap {
-        let key_ok = matches!(&self.rendered, Some((t, s, c, b, w, p))
+        let key_ok = matches!(&self.rendered, Some((t, s, c, b, w, sm, p))
             if *t == self.text && s == style && *c == color && *b == background && *w == self.w
-               && p.height() == self.h.ceil() as u32);
+               && *sm == smooth && p.height() == self.h.ceil() as u32);
         if !key_ok {
             self.layout(eng, style, dpi);
             let (w, h) = (self.w.ceil().max(1.0) as u32, self.h.ceil().max(1.0) as u32);
@@ -300,13 +302,14 @@ impl TextBox {
                             continue;
                         }
                         let i = (yy * pw + xx) as usize;
-                        blend(&mut pixels[i], Rgba { r: c.r(), g: c.g(), b: c.b(), a: c.a() });
+                        let a = if smooth { c.a() } else if c.a() >= 128 { 255 } else { 0 };
+                        blend(&mut pixels[i], Rgba { r: c.r(), g: c.g(), b: c.b(), a });
                     }
                 }
             });
-            self.rendered = Some((self.text.clone(), style.clone(), color, background, self.w, p));
+            self.rendered = Some((self.text.clone(), style.clone(), color, background, self.w, smooth, p));
         }
-        &self.rendered.as_ref().unwrap().5
+        &self.rendered.as_ref().unwrap().6
     }
 }
 
@@ -355,7 +358,12 @@ mod tests {
         }
         let mut t = TextBox::new(0.0, 0.0, 200.0, 20.0);
         t.insert("Paint");
-        let p = t.render(&mut eng, &TextStyle { size_pt: 24.0, ..Default::default() }, Rgba::BLACK, None, 96.0);
+        let style = TextStyle { size_pt: 24.0, ..Default::default() };
+        let p = t.render(&mut eng, &style, Rgba::BLACK, None, 96.0, true);
         assert!(p.pixels().iter().any(|c| c.alpha() > 200));
+        assert!(p.pixels().iter().any(|c| c.alpha() > 0 && c.alpha() < 255));
+        let p = t.render(&mut eng, &style, Rgba::BLACK, None, 96.0, false);
+        assert!(p.pixels().iter().any(|c| c.alpha() == 255));
+        assert!(p.pixels().iter().all(|c| c.alpha() == 0 || c.alpha() == 255));
     }
 }
