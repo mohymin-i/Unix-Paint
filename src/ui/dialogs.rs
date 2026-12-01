@@ -795,7 +795,11 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                     let saved = if as_project {
                         app.save_as_then(Some(crate::io::Format::Project), after.clone())
                     } else {
-                        app.finish_save(&o.job, false)
+                        let ok = app.finish_save(&o.job, false);
+                        if ok && !o.notes.is_empty() {
+                            app.losses_accepted = Some((o.job.path.clone(), o.job.format));
+                        }
+                        ok
                     };
                     if let (true, Some(a)) = (saved, after) {
                         app.proceed(a);

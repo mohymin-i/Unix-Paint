@@ -103,6 +103,10 @@ pub struct Settings {
     pub shortcuts: crate::keymap::Keymap,
     /// Commands shown in the quick-access toolbar next to the menus (action ids).
     pub quick_access: Vec<String>,
+    /// The settings as this window last read or wrote them, so saving only overwrites what this
+    /// window changed (another Paint window may have saved changes of its own meanwhile).
+    #[serde(skip)]
+    base: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -190,6 +194,7 @@ impl Default for Settings {
             page: PageSetup::default(),
             shortcuts: crate::keymap::Keymap::new(),
             quick_access: vec!["save".into(), "undo".into(), "redo".into()],
+            base: None,
         }
     }
 }
@@ -208,6 +213,7 @@ impl Settings {
     pub fn load() -> Self {
         let mut s = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Self::parse(&t)).unwrap_or_default();
         s.sanitize();
+        s.base = serde_json::to_value(&s).ok();
         s
     }
 
@@ -267,20 +273,44 @@ impl Settings {
         (self.fill_tolerance.min(100) as u32 * 255 / 100) as u8
     }
 
-    pub fn save(&self) {
+    pub fn save(&mut self) {
         if let Some(p) = Self::path() {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(s) = serde_json::to_string_pretty(self) {
-                // Write-then-rename so a crash mid-write can't leave a truncated file.
-                // The pid keeps two running instances from writing the same temporary file.
-                let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
-                if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, &p).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
+            self.save_to(&p);
+        }
+    }
+
+    /// Write the settings, merged with what's in the file now: only values this window changed
+    /// since it last read or wrote the file replace the file's, so two open windows don't undo
+    /// each other's changes. Afterwards this window also has the other's changes.
+    fn save_to(&mut self, p: &Path) {
+        let Ok(serde_json::Value::Object(ours)) = serde_json::to_value(&*self) else { return };
+        let theirs = std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let mut merged = match theirs {
+            Some(serde_json::Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+        let base = self.base.as_ref().and_then(|b| b.as_object());
+        for (k, v) in ours {
+            if base.is_none_or(|b| b.get(&k) != Some(&v)) {
+                merged.insert(k, v);
             }
         }
+        let merged = serde_json::Value::Object(merged);
+        let Ok(text) = serde_json::to_string_pretty(&merged) else { return };
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Write-then-rename so a crash mid-write can't leave a truncated file.
+        // The pid keeps two running instances from writing the same temporary file.
+        let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, p).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        let mut now = Self::parse(&text);
+        now.sanitize();
+        now.base = serde_json::to_value(&now).ok();
+        *self = now;
     }
 
     pub fn size(&self, k: BrushKind) -> f32 {
@@ -340,6 +370,31 @@ mod tests {
         assert!(s.show_grid);
         assert_eq!(s.theme, Settings::default().theme);
         assert_eq!(Settings::parse("not json").new_width, Settings::default().new_width);
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        let dir = std::env::temp_dir().join(format!("unix-paint-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let _ = std::fs::remove_file(&p);
+        let start = |p: &Path| {
+            let mut s = std::fs::read_to_string(p).map(|t| Settings::parse(&t)).unwrap_or_default();
+            s.base = serde_json::to_value(&s).ok();
+            s
+        };
+        let mut a = start(&p);
+        let mut b = start(&p);
+        // Window A turns on gridlines and saves; window B, opened earlier, changes the theme.
+        a.show_grid = true;
+        a.save_to(&p);
+        b.theme = ThemePref::Dark;
+        b.save_to(&p);
+        let disk = start(&p);
+        assert!(disk.show_grid, "B's save must not undo A's change");
+        assert_eq!(disk.theme, ThemePref::Dark);
+        assert!(b.show_grid, "B picks up A's change");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

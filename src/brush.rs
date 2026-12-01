@@ -323,6 +323,9 @@ impl Stroke {
 
     /// Add a pointer position; returns true if anything was drawn.
     pub fn add_point(&mut self, x: f32, y: f32) -> bool {
+        if !(x.is_finite() && y.is_finite()) {
+            return false;
+        }
         let p0 = self.last.unwrap_or((x, y));
         self.last = Some((x, y));
         self.segment(p0, (x, y));
@@ -453,7 +456,8 @@ impl Stroke {
         } else {
             pb.line_to(b.0, b.1);
         }
-        let path = pb.finish().unwrap();
+        // `None` only for degenerate input (non-finite coordinates): draw nothing.
+        let Some(path) = pb.finish() else { return };
         let paint = self.cov_paint(1.0);
         let st = SkStroke { width, line_cap: cap, line_join: LineJoin::Round, ..Default::default() };
         self.cov.stroke_path(&path, &paint, &st, Transform::identity(), None);
@@ -494,7 +498,7 @@ impl Stroke {
             let mut pb = PathBuilder::new();
             pb.move_to(p0.0, p0.1);
             pb.line_to(p1.0 + if p0 == p1 { 0.01 } else { 0.0 }, p1.1);
-            let path = pb.finish().unwrap();
+            let Some(path) = pb.finish() else { continue };
             let paint = self.cov_paint(intensity);
             let st = SkStroke { width: bw, line_cap: LineCap::Round, ..Default::default() };
             self.cov.stroke_path(&path, &paint, &st, Transform::identity(), None);
@@ -628,7 +632,7 @@ fn rect_nib(len: f32, thick: f32, angle_deg: f32) -> Vec<(f32, f32)> {
 }
 
 fn convex_hull(mut pts: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
-    pts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     pts.dedup();
     if pts.len() < 3 {
         return pts;

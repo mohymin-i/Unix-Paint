@@ -826,6 +826,13 @@ fn on_press(app: &mut PaintApp, p: Pos2, b: egui::PointerButton, mods: egui::Mod
 
     // ---- tools
     let color = color_for(app, b);
+    let draws = matches!(app.tool, Tool::Pencil | Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Text | Tool::Shape);
+    if draws && !app.doc.active_layer().visible {
+        // Nothing drawn on a hidden layer would show; say so instead of drawing blind.
+        let name = app.doc.active_layer().name.clone();
+        app.notify(format!("“{name}” is hidden. Show it in the Layers panel to draw on it."));
+        return;
+    }
     match app.tool {
         Tool::Pencil | Tool::Brush | Tool::Eraser => {
             let kind = match app.tool {
@@ -924,6 +931,14 @@ fn on_drag(app: &mut PaintApp, p: Pos2, mods: egui::Modifiers) {
         s.stroke.add_point(d.0, d.1);
         return;
     }
+    // The lasso grows with every move: add to it in place rather than cloning it each time.
+    if let Some(Drag::Lasso(pts)) = app.canvas.drag.as_mut() {
+        let c = (d.0.clamp(0.0, app.doc.width as f32), d.1.clamp(0.0, app.doc.height as f32));
+        if pts.last().is_none_or(|l| (l.0 - c.0).abs() + (l.1 - c.1).abs() >= 1.0) {
+            pts.push(c);
+        }
+        return;
+    }
     let Some(drag) = app.canvas.drag.clone() else { return };
     match drag {
         Drag::Pan { grab, orig } => {
@@ -934,13 +949,7 @@ fn on_drag(app: &mut PaintApp, p: Pos2, mods: egui::Modifiers) {
             let cur = if mods.shift { constrain(ShapeKind::Rectangle, start, cur) } else { cur };
             app.canvas.drag = Some(Drag::Marquee { start, cur });
         }
-        Drag::Lasso(mut pts) => {
-            let c = (d.0.clamp(0.0, app.doc.width as f32), d.1.clamp(0.0, app.doc.height as f32));
-            if pts.last().is_none_or(|l| (l.0 - c.0).abs() + (l.1 - c.1).abs() >= 1.0) {
-                pts.push(c);
-            }
-            app.canvas.drag = Some(Drag::Lasso(pts));
-        }
+        Drag::Lasso(_) => {}
         Drag::MoveSel { grab, orig } => {
             let to = (orig.x + (d.0 - grab.0).round() as i32, orig.y + (d.1 - grab.1).round() as i32);
             // Shift+drag leaves a trail of copies behind, as in classic Paint.

@@ -137,6 +137,9 @@ pub struct PaintApp {
     background: Vec<(std::sync::mpsc::Receiver<Result<(), String>>, String)>,
     /// Copies unsaved work aside for crash recovery (not in scripted runs).
     recovery: Option<crate::recovery::Recovery>,
+    /// The file (and format) whose losses the user already accepted, so Ctrl+S doesn't ask again
+    /// each time until another picture is opened.
+    pub losses_accepted: Option<(PathBuf, Format)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -233,6 +236,7 @@ impl PaintApp {
             ephemeral,
             background: Vec::new(),
             recovery: None,
+            losses_accepted: None,
         };
         if !ephemeral || std::env::var_os("UNIX_PAINT_RECOVERY_DIR").is_some() {
             // Look for work left by windows that crashed before claiming a slot of our own.
@@ -458,6 +462,7 @@ impl PaintApp {
 
     /// Drop every uncommitted object and in-flight pointer interaction.
     fn reset_interaction(&mut self) {
+        self.losses_accepted = None;
         self.selection = None;
         self.shape = None;
         self.text = None;
@@ -616,7 +621,8 @@ impl PaintApp {
     pub fn save_job(&mut self, job: SaveJob, ask_quality: bool) -> bool {
         let notes = self.save_losses(job.format);
         let ask_quality = ask_quality && job.format == Format::Jpeg;
-        if ask_quality || (!notes.is_empty() && self.settings.warn_before_lossy_save) {
+        let accepted = self.losses_accepted.as_ref().is_some_and(|(p, f)| *p == job.path && *f == job.format);
+        if ask_quality || (!notes.is_empty() && self.settings.warn_before_lossy_save && !accepted) {
             self.dialog = Some(Dialog::save_options(self, job, notes, ask_quality));
             return false;
         }
@@ -925,14 +931,16 @@ impl PaintApp {
 
     pub fn rotate(&mut self, degrees: f32) {
         let q = degrees.rem_euclid(360.0);
-        if self.selection.is_none() {
-            // The canvas grows to fit the rotated picture; keep it within the size limit.
-            let (w, h) = (self.doc.width as f32, self.doc.height as f32);
-            let (s, c) = (q.to_radians().sin().abs(), q.to_radians().cos().abs());
-            if (w * c + h * s).max(w * s + h * c) > crate::doc::MAX_DIM as f32 + 0.5 {
-                self.error("The rotated picture would be too large.");
-                return;
-            }
+        // The canvas (or the selection) grows to fit the rotated picture; keep it within the size
+        // limit, or the pixel buffer couldn't be allocated.
+        let (w, h) = match &self.selection {
+            Some(s) => (s.dest.w as f32, s.dest.h as f32),
+            None => (self.doc.width as f32, self.doc.height as f32),
+        };
+        let (s, c) = (q.to_radians().sin().abs(), q.to_radians().cos().abs());
+        if (w * c + h * s).max(w * s + h * c) > crate::doc::MAX_DIM as f32 + 0.5 {
+            self.error("The rotated picture would be too large.");
+            return;
         }
         if (q % 90.0).abs() < 1e-3 {
             let quarters = (q / 90.0).round() as u32;
@@ -968,7 +976,9 @@ impl PaintApp {
             self.error("The skewed picture would be too large. Try a smaller angle.");
             return;
         }
-        if self.selection.as_ref().is_some_and(|s| s.is_lifted() || s.src != self.doc.bounds()) {
+        // Select all (an unmoved, unmasked selection of the whole canvas) resizes the picture
+        // itself; any other selection, including an inverted one, resizes just its content.
+        if self.selection.as_ref().is_some_and(|s| s.is_lifted() || s.src != self.doc.bounds() || s.mask.is_some()) {
             self.lift_selection();
             if let Some(s) = self.selection.as_mut() {
                 let before = s.dest;
@@ -1319,7 +1329,7 @@ impl PaintApp {
 
     // ------------------------------------------------------------------ frame
 
-    pub fn persist_settings(&self) {
+    pub fn persist_settings(&mut self) {
         if !self.ephemeral {
             self.settings.save();
         }

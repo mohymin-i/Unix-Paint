@@ -49,9 +49,13 @@ impl PendingShape {
     }
 
     pub fn is_degenerate(&self) -> bool {
+        // A polygon can be down to one point after Esc takes back the point being placed.
+        if self.pts.len() < 2 {
+            return true;
+        }
         let (a, b) = (self.pts[0], self.pts[1]);
         match self.kind {
-            ShapeKind::Polygon => self.pts.len() < 2,
+            ShapeKind::Polygon => false,
             _ => (a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() < 1.0,
         }
     }

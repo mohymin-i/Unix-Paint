@@ -292,6 +292,15 @@ impl PaintApp {
             "addlayer" => self.add_layer(),
             "duplicatelayer" => self.duplicate_layer(),
             "mergedown" => self.merge_down(),
+            "deletelayer" => self.delete_layer(),
+            "flatten" => self.flatten_layers(),
+            "layer" => self.select_layer(n(0) as usize),
+            "togglelayer" => self.toggle_layer_visibility((n(0) as usize).min(self.doc.layers.len().saturating_sub(1))),
+            "movelayer" => self.move_layer(n(0) > 0.0),
+            "bgvisible" => {
+                let v = !self.doc.background_visible;
+                self.set_background_visible(v);
+            }
             "layers" => self.settings.show_layers = !self.settings.show_layers,
             "rulers" => self.settings.show_rulers = !self.settings.show_rulers,
             "grid" => self.settings.show_grid = !self.settings.show_grid,
