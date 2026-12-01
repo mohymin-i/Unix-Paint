@@ -72,9 +72,13 @@ cargo build --release
   signed `target/Paint.app` and wraps it in `target/Paint-<version>.dmg`: open the disk image and
   drag Paint onto Applications. The app is built for the build Mac's chip: one built on Apple
   silicon runs on every Apple silicon Mac (M1 or later) with macOS 11 or later, but not on Intel.
-  It has no Developer ID signature, so when the disk image is downloaded or AirDropped to another
-  Mac, macOS blocks the first launch: allow it once under System Settings > Privacy & Security >
-  Open Anyway. To remove it again, quit Paint and double-click
+  By default it has no Developer ID signature, so when the disk image is downloaded or AirDropped
+  to another Mac, macOS blocks the first launch: allow it once under System Settings > Privacy &
+  Security > Open Anyway. With an Apple Developer Program membership you can sign and notarise
+  it instead, so it opens cleanly everywhere: `PAINT_SIGN_IDENTITY="Developer ID Application:
+  Your Name (TEAMID)" PAINT_NOTARY_PROFILE=paint-notary packaging/macos-dmg.sh`, after saving
+  notarisation credentials once with `xcrun notarytool store-credentials paint-notary`.
+  To remove it again, quit Paint and double-click
   *Uninstall Paint.command* on the disk image, or run
   `sh /Applications/Paint.app/Contents/Resources/uninstall.sh` (`--dry-run` lists what it would
   remove). It deletes the app, its settings and crash-recovery copies

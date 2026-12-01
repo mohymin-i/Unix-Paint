@@ -78,9 +78,16 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-# Ad-hoc sign the whole bundle so Gatekeeper and Launch Services accept it on this Mac.
-# (Distributing to other Macs needs a Developer ID signature and notarisation instead.)
-if command -v codesign >/dev/null; then
+# Signing. By default the bundle is ad-hoc signed, which is enough on the Mac that built it.
+# To give it to other Macs, set PAINT_SIGN_IDENTITY to your Developer ID certificate's name
+# (as `security find-identity -v -p codesigning` lists it), e.g.
+#   PAINT_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" sh packaging/macos-dmg.sh
+# That signs with the hardened runtime and a secure timestamp, which notarisation requires.
+# Paint needs no entitlements: it doesn't use JIT, plug-ins, the camera or Apple Events.
+if [ -n "${PAINT_SIGN_IDENTITY:-}" ]; then
+  codesign --force --options runtime --timestamp --sign "$PAINT_SIGN_IDENTITY" "$APP"
+  codesign --verify --strict --verbose=2 "$APP"
+elif command -v codesign >/dev/null; then
   codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "warning: codesign failed; macOS may refuse to open the app." >&2
 fi
 echo "Built $APP"
