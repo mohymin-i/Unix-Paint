@@ -47,10 +47,11 @@ fn main() -> eframe::Result {
                     }
                 }
             }
-            // Hidden: write the generated app icon (used by packaging scripts).
+            // Hidden: write the generated app icon, `--export-icon PATH [SIZE]` (packaging scripts).
             "--export-icon" => {
                 let p = PathBuf::from(args.next().unwrap_or_else(|| "unix-paint.png".into()));
-                let icon = app_icon_sized(256);
+                let size = args.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(256).clamp(16, 2048);
+                let icon = app_icon_sized(size);
                 let img = image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba).expect("icon");
                 if let Err(e) = img.save(&p) {
                     eprintln!("{e}");

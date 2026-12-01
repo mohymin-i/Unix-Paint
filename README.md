@@ -68,8 +68,14 @@ cargo build --release
   the XDG desktop portal and the clipboard works on both Wayland and X11. To install for the
   current user (binary, `.desktop` entry, icon): `packaging/install-linux.sh`.
 - **macOS** (11 or later, Apple silicon or Intel): install the Xcode command line tools
-  (`xcode-select --install`) and Rust, then run `packaging/macos-bundle.sh` to build an ad-hoc
-  signed `target/Paint.app`, and copy it to `/Applications`. The app opens pictures from Finder
+  (`xcode-select --install`) and Rust, then run `packaging/macos-dmg.sh`. It builds an ad-hoc
+  signed `target/Paint.app` and wraps it in `target/Paint-<version>.dmg`: open the disk image and
+  drag Paint onto Applications. To remove it again, quit Paint and double-click
+  *Uninstall Paint.command* on the disk image, or run
+  `sh /Applications/Paint.app/Contents/Resources/uninstall.sh` (`--dry-run` lists what it would
+  remove). It deletes the app, its settings and crash-recovery copies
+  (`~/Library/Application Support/unix-paint`) and the files macOS keeps for it, and asks first.
+  (`packaging/macos-bundle.sh` alone just builds the app.) The app opens pictures from Finder
   (Open With, double-click, dropping on the Dock icon) and owns `.paint` projects. Keyboard
   shortcuts you set up use ⌘ where Linux uses Ctrl (F11 is taken by macOS, so pick another key
   for full screen). ⌘Q in the app menu asks to save unsaved changes first. Pinch on a trackpad to
@@ -116,7 +122,7 @@ src/
   script.rs       scripted UI driver for tests
   ui/             toolbar, canvas, menus/status bar/layers panel, dialogs, theme, shortcuts
 re/               reverse-engineering notes and scripts (Ghidra, PE resources)
-packaging/        .desktop file, Linux install script, macOS bundle script
+packaging/        .desktop file, Linux install script, macOS app/.dmg build and uninstall scripts
 ```
 
 ## Credits
