@@ -66,6 +66,10 @@ pub struct TextBox {
     /// Text the input method is still composing (shown at the caret, not yet part of `text`).
     pub preedit: String,
     buffer: Option<Buffer>,
+    /// (text, caret) before each edit, for Ctrl+Z inside the box. Typing a word is one step.
+    edits: Vec<(String, usize)>,
+    /// The last edit was typing a character, so the next one joins its undo step.
+    typing: bool,
     /// Cache key for the rendered pixmap.
     rendered: Option<(String, TextStyle, Rgba, Option<Rgba>, f32, bool, Pixmap)>,
 }
@@ -76,7 +80,55 @@ pub fn pt_to_px(pt: f32, dpi: f32) -> f32 {
 
 impl TextBox {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        TextBox { x, y, w: w.max(8.0), h: h.max(8.0), text: String::new(), caret: 0, anchor: None, preedit: String::new(), buffer: None, rendered: None }
+        TextBox {
+            x,
+            y,
+            w: w.max(8.0),
+            h: h.max(8.0),
+            text: String::new(),
+            caret: 0,
+            anchor: None,
+            preedit: String::new(),
+            buffer: None,
+            edits: Vec::new(),
+            typing: false,
+            rendered: None,
+        }
+    }
+
+    /// What's needed to bring this box back for editing after it was drawn onto the canvas.
+    pub fn record(&self, style: &TextStyle, color: Rgba, background: Option<Rgba>) -> TextRecord {
+        TextRecord { x: self.x, y: self.y, w: self.w, h: self.h, text: self.text.clone(), style: style.clone(), color, background }
+    }
+
+    /// A live box with the recorded text, caret at the end.
+    pub fn from_record(r: &TextRecord) -> Self {
+        let mut t = TextBox::new(r.x, r.y, r.w, r.h);
+        t.text = r.text.clone();
+        t.caret = t.text.len();
+        t
+    }
+
+    /// Remember the state before an edit. Consecutive typed characters share one step, so
+    /// Ctrl+Z takes back a word at a time rather than a letter.
+    fn checkpoint(&mut self, typing: bool) {
+        if !(typing && self.typing) {
+            self.edits.push((self.text.clone(), self.caret));
+            if self.edits.len() > 200 {
+                self.edits.remove(0);
+            }
+        }
+        self.typing = typing;
+    }
+
+    /// Undo the last edit made in this box. False when there is none left.
+    pub fn undo_edit(&mut self) -> bool {
+        let Some((text, caret)) = self.edits.pop() else { return false };
+        self.text = text;
+        self.caret = caret.min(self.text.len());
+        self.anchor = None;
+        self.typing = false;
+        true
     }
 
     fn attrs<'a>(style: &'a TextStyle, family: &'a str, color: Rgba) -> Attrs<'a> {
@@ -190,14 +242,21 @@ impl TextBox {
     }
 
     pub fn insert(&mut self, s: &str) {
-        self.delete_selection();
         let s: String = s.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+        let mut chars = s.chars();
+        let one_letter = matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_whitespace());
+        self.checkpoint(one_letter && self.selected_text().is_none());
+        self.delete_selection();
         self.text.insert_str(self.caret, &s);
         self.caret += s.len();
     }
 
     pub fn backspace(&mut self) {
-        if self.delete_selection() || self.caret == 0 {
+        if self.selected_text().is_none() && self.caret == 0 {
+            return;
+        }
+        self.checkpoint(false);
+        if self.delete_selection() {
             return;
         }
         let prev = self.text[..self.caret].char_indices().next_back().map(|(i, _)| i).unwrap_or(0);
@@ -206,14 +265,79 @@ impl TextBox {
     }
 
     pub fn delete(&mut self) {
-        if self.delete_selection() || self.caret >= self.text.len() {
+        if self.selected_text().is_none() && self.caret >= self.text.len() {
+            return;
+        }
+        self.checkpoint(false);
+        if self.delete_selection() {
             return;
         }
         let next = self.text[self.caret..].char_indices().nth(1).map(|(i, _)| self.caret + i).unwrap_or(self.text.len());
         self.text.replace_range(self.caret..next, "");
     }
 
+    /// Start of the word before the caret (skipping spaces first), like Ctrl+← in editors.
+    fn word_start_before(&self, from: usize) -> usize {
+        let before = &self.text[..from];
+        let trimmed = before.trim_end_matches(|c: char| !c.is_alphanumeric());
+        trimmed.rfind(|c: char| !c.is_alphanumeric()).map(|i| i + trimmed[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(0)
+    }
+
+    /// End of the word after the caret (skipping spaces first), like Ctrl+→.
+    fn word_end_after(&self, from: usize) -> usize {
+        let after = &self.text[from..];
+        let skip = after.len() - after.trim_start_matches(|c: char| !c.is_alphanumeric()).len();
+        let rest = &after[skip..];
+        from + skip + rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len())
+    }
+
+    pub fn word_left(&mut self, extend: bool) {
+        let p = self.word_start_before(self.caret);
+        self.set_caret(p, extend);
+    }
+
+    pub fn word_right(&mut self, extend: bool) {
+        let p = self.word_end_after(self.caret);
+        self.set_caret(p, extend);
+    }
+
+    /// Delete back to the start of the word (Ctrl+Backspace), or the selection.
+    pub fn delete_word_back(&mut self) {
+        if self.selected_text().is_none() {
+            let p = self.word_start_before(self.caret);
+            if p == self.caret {
+                return;
+            }
+            self.anchor = Some(p);
+        }
+        self.backspace();
+    }
+
+    /// Delete to the end of the word (Ctrl+Delete), or the selection.
+    pub fn delete_word_forward(&mut self) {
+        if self.selected_text().is_none() {
+            let p = self.word_end_after(self.caret);
+            if p == self.caret {
+                return;
+            }
+            self.anchor = Some(p);
+        }
+        self.backspace();
+    }
+
+    /// Select the word at a point (double-click).
+    pub fn select_word_at(&mut self, x: f32, y: f32) {
+        let p = self.hit(x, y);
+        let is_word = |c: char| c.is_alphanumeric();
+        let start = self.text[..p].rfind(|c: char| !is_word(c)).map(|i| i + self.text[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(0);
+        let end = p + self.text[p..].find(|c: char| !is_word(c)).unwrap_or(self.text.len() - p);
+        self.anchor = Some(start);
+        self.caret = end;
+        self.typing = false;
+    }
+
     fn set_caret(&mut self, pos: usize, extend: bool) {
+        self.typing = false;
         if extend {
             if self.anchor.is_none() {
                 self.anchor = Some(self.caret);
@@ -313,6 +437,19 @@ impl TextBox {
     }
 }
 
+/// A text box as it was when drawn onto the canvas, kept with the "Draw text" undo step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRecord {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub text: String,
+    pub style: TextStyle,
+    pub color: Rgba,
+    pub background: Option<Rgba>,
+}
+
 fn blend(dst: &mut PremultipliedColorU8, src: Rgba) {
     if src.a == 0 {
         return;
@@ -348,6 +485,50 @@ mod tests {
         t.select_all();
         t.delete();
         assert_eq!(t.text, "");
+    }
+
+    #[test]
+    fn undo_inside_the_box_takes_back_words() {
+        let mut t = TextBox::new(0.0, 0.0, 100.0, 20.0);
+        for c in "hello world".chars() {
+            t.insert(&c.to_string());
+        }
+        t.backspace();
+        assert_eq!(t.text, "hello worl");
+        assert!(t.undo_edit());
+        assert_eq!(t.text, "hello world");
+        assert!(t.undo_edit()); // "world"
+        assert_eq!(t.text, "hello ");
+        assert!(t.undo_edit()); // the space
+        assert!(t.undo_edit()); // "hello"
+        assert_eq!(t.text, "");
+        assert!(!t.undo_edit());
+    }
+
+    #[test]
+    fn word_navigation_and_deletion() {
+        let mut t = TextBox::new(0.0, 0.0, 100.0, 20.0);
+        t.insert("one two  three");
+        t.word_left(false);
+        assert_eq!(t.caret, 9);
+        t.word_left(false);
+        assert_eq!(t.caret, 4);
+        t.word_right(false);
+        assert_eq!(t.caret, 7);
+        t.delete_word_back();
+        assert_eq!(t.text, "one   three");
+        t.home(false);
+        t.delete_word_forward();
+        assert_eq!(t.text, "   three");
+    }
+
+    #[test]
+    fn records_round_trip() {
+        let mut t = TextBox::new(3.0, 4.0, 50.0, 20.0);
+        t.insert("Hi");
+        let r = t.record(&TextStyle::default(), Rgba::BLACK, None);
+        let u = TextBox::from_record(&r);
+        assert_eq!((u.x, u.y, u.w, u.text.as_str(), u.caret), (3.0, 4.0, 50.0, "Hi", 2));
     }
 
     #[test]

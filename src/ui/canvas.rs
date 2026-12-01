@@ -780,7 +780,7 @@ fn on_press(app: &mut PaintApp, p: Pos2, b: egui::PointerButton, mods: egui::Mod
         if r.contains(p) {
             t.click(d.0 - t.x, d.1 - t.y, mods.shift);
             if double {
-                t.select_all();
+                t.select_word_at(d.0 - t.x, d.1 - t.y);
             }
             app.canvas.drag = Some(Drag::TextSelect);
             return;
@@ -808,22 +808,7 @@ fn on_press(app: &mut PaintApp, p: Pos2, b: egui::PointerButton, mods: egui::Mod
                 if mods.command {
                     let lifted = app.selection.as_ref().unwrap().is_lifted();
                     if lifted {
-                        let key = app.transparent_key();
-                        let s = app.selection.as_mut().unwrap();
-                        s.prepare(key);
-                        if let Some(o) = s.overlay(key) {
-                            let px = o.pixmap.clone();
-                            let t = o.transform;
-                            let layer = app.doc.active_pixels_mut();
-                            match t {
-                                Some(t) => layer.draw_pixmap(0, 0, px.as_ref(), &tiny_skia::PixmapPaint::default(), t, None),
-                                None => raster::draw_over(layer, &px, dest.x, dest.y, 1.0),
-                            }
-                            // The copy lands under the floating selection; when that is drawn as
-                            // its own texture the canvas must be refreshed or the copy only shows
-                            // up once something else repaints that area.
-                            app.invalidate(dest.inflate(1));
-                        }
+                        stamp_floating(app);
                     } else {
                         // Copy the pixels without leaving a hole behind.
                         app.history.begin_selection(&app.doc);
@@ -851,6 +836,16 @@ fn on_press(app: &mut PaintApp, p: Pos2, b: egui::PointerButton, mods: egui::Mod
             let size = app.settings.size(kind);
             let opacity = if kind == BrushKind::Eraser { 1.0 } else { app.settings.opacity(kind) };
             let mut s = Stroke::new(kind, color, size, opacity, app.doc.width, app.doc.height).smooth(app.settings.smooth_edges);
+            if kind == BrushKind::Eraser {
+                s.color = app.settings.secondary;
+                if b == egui::PointerButton::Secondary {
+                    // Classic Paint: the right button replaces colour 1 with colour 2 under the eraser.
+                    s.replace_only(app.doc.active_layer().pixels.clone(), app.settings.primary);
+                } else if app.settings.classic_eraser && app.doc.active == 0 && app.doc.background_visible {
+                    // Classic Paint: erasing the picture paints colour 2.
+                    s.erase = false;
+                }
+            }
             s.add_point(d.0, d.1);
             app.history.begin_patch(&app.doc);
             app.stroke = Some(ActiveStroke { stroke: s, last_tick: Instant::now() });
@@ -944,9 +939,14 @@ fn on_drag(app: &mut PaintApp, p: Pos2, mods: egui::Modifiers) {
             app.canvas.drag = Some(Drag::Lasso(pts));
         }
         Drag::MoveSel { grab, orig } => {
+            let to = (orig.x + (d.0 - grab.0).round() as i32, orig.y + (d.1 - grab.1).round() as i32);
+            // Shift+drag leaves a trail of copies behind, as in classic Paint.
+            if mods.shift && app.selection.as_ref().is_some_and(|s| (s.dest.x, s.dest.y) != to) {
+                stamp_floating(app);
+            }
             if let Some(s) = app.selection.as_mut() {
-                s.dest.x = orig.x + (d.0 - grab.0).round() as i32;
-                s.dest.y = orig.y + (d.1 - grab.1).round() as i32;
+                s.dest.x = to.0;
+                s.dest.y = to.1;
             }
         }
         Drag::ResizeSel { handle, orig } => {
@@ -1036,6 +1036,30 @@ fn on_drag(app: &mut PaintApp, p: Pos2, mods: egui::Modifiers) {
             }
         }
         Drag::None => {}
+    }
+}
+
+/// Stamp a copy of the floating selection onto the layer where it is now (Ctrl+drag stamping,
+/// Shift+drag trails). The selection keeps floating.
+fn stamp_floating(app: &mut PaintApp) {
+    let key = app.transparent_key();
+    let Some(s) = app.selection.as_mut() else { return };
+    if !s.is_lifted() {
+        return;
+    }
+    let dest = s.dest;
+    s.prepare(key);
+    if let Some(o) = s.overlay(key) {
+        let px = o.pixmap.clone();
+        let t = o.transform;
+        let layer = app.doc.active_pixels_mut();
+        match t {
+            Some(t) => layer.draw_pixmap(0, 0, px.as_ref(), &tiny_skia::PixmapPaint::default(), t, None),
+            None => raster::draw_over(layer, &px, dest.x, dest.y, 1.0),
+        }
+        // The copy lands under the floating selection; when that is drawn as its own texture
+        // the canvas must be refreshed or the copy only shows up once something else repaints.
+        app.invalidate(dest.inflate(1));
     }
 }
 

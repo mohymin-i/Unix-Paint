@@ -86,6 +86,9 @@ pub struct Settings {
     pub smooth_resize: bool,
     /// Fill bucket tolerance in percent (0 = only the exact colour).
     pub fill_tolerance: u8,
+    /// On the bottom layer over a visible background, the eraser paints colour 2 like classic
+    /// Paint instead of cutting a transparent hole. Upper layers always erase to transparency.
+    pub classic_eraser: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -140,6 +143,7 @@ impl Default for Settings {
             smooth_edges: false,
             smooth_resize: false,
             fill_tolerance: 0,
+            classic_eraser: true,
         }
     }
 }

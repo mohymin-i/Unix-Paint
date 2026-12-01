@@ -200,27 +200,27 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
 /// the text-formatting ones are left for the global shortcuts (save, new, ...).
 fn text_keys(app: &mut PaintApp, ctx: &egui::Context) {
     let cmd = Modifiers::COMMAND;
-    // Ctrl+Shift chords (redo, invert colours, ...) belong to the global handler.
-    if ctx.input(|i| i.modifiers.command && i.modifiers.shift) {
-        return;
-    }
-    if sc(ctx, cmd, Key::B) {
-        app.settings.text.bold = !app.settings.text.bold;
-    }
-    if sc(ctx, cmd, Key::I) {
-        app.settings.text.italic = !app.settings.text.italic;
-    }
-    if sc(ctx, cmd, Key::U) {
-        app.settings.text.underline = !app.settings.text.underline;
-    }
-    if sc(ctx, cmd, Key::A) {
-        if let Some(t) = app.text.as_mut() {
-            t.select_all();
+    // Ctrl+Shift chords (redo, invert colours, ...) belong to the global handler; `sc` would
+    // also match them as the plain Ctrl chord, so the formatting keys skip them.
+    if !ctx.input(|i| i.modifiers.command && i.modifiers.shift) {
+        if sc(ctx, cmd, Key::B) {
+            app.settings.text.bold = !app.settings.text.bold;
         }
-    }
-    if sc(ctx, cmd, Key::Z) {
-        app.undo();
-        return;
+        if sc(ctx, cmd, Key::I) {
+            app.settings.text.italic = !app.settings.text.italic;
+        }
+        if sc(ctx, cmd, Key::U) {
+            app.settings.text.underline = !app.settings.text.underline;
+        }
+        if sc(ctx, cmd, Key::A) {
+            if let Some(t) = app.text.as_mut() {
+                t.select_all();
+            }
+        }
+        if sc(ctx, cmd, Key::Z) {
+            app.undo();
+            return;
+        }
     }
     let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
     let mut consumed = false;
@@ -260,10 +260,16 @@ fn text_keys(app: &mut PaintApp, ctx: &egui::Context) {
                 let ext = modifiers.shift;
                 // ⌘← / ⌘→ jump to the start / end of the line on macOS.
                 let mac_cmd = cfg!(target_os = "macos") && modifiers.mac_cmd;
+                // Word-wise moves and deletes: ⌥ on macOS, Ctrl elsewhere.
+                let word = if cfg!(target_os = "macos") { modifiers.alt } else { modifiers.ctrl };
                 consumed = true;
                 match key {
                     Key::ArrowLeft if mac_cmd => t.home(ext),
                     Key::ArrowRight if mac_cmd => t.end(ext),
+                    Key::ArrowLeft if word => t.word_left(ext),
+                    Key::ArrowRight if word => t.word_right(ext),
+                    Key::Backspace if word => t.delete_word_back(),
+                    Key::Delete if word => t.delete_word_forward(),
                     Key::Backspace => t.backspace(),
                     Key::Delete => t.delete(),
                     Key::Enter => t.insert("\n"),
@@ -290,7 +296,8 @@ fn text_keys(app: &mut PaintApp, ctx: &egui::Context) {
     ctx.input_mut(|i| {
         i.events.retain(|e| match e {
             egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) | egui::Event::PasteImage(_) => false,
-            egui::Event::Key { modifiers, .. } => modifiers.command,
+            // Command chords and the F1 / F11 / F12 keys still reach the global shortcuts.
+            egui::Event::Key { key, modifiers, .. } => modifiers.command || matches!(key, Key::F1 | Key::F11 | Key::F12),
             _ => true,
         });
     });

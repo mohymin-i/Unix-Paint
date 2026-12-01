@@ -20,6 +20,9 @@ struct Step {
     id: u64,
     label: String,
     change: Change,
+    /// What the step was made from, for steps that can be reopened for editing (the text box
+    /// behind "Draw text").
+    tag: Option<Box<dyn std::any::Any>>,
 }
 
 impl Step {
@@ -108,18 +111,32 @@ impl History {
         self.pending = Some((doc.active, doc.active_layer().pixels.clone()));
     }
 
-    /// Finish an edit started with `begin_patch`, recording only `rect`.
-    pub fn end_patch(&mut self, doc: &Document, label: &str, rect: Rect) {
-        let Some((layer, full_before)) = self.pending.take() else { return };
+    /// Finish an edit started with `begin_patch`, recording only `rect`. Returns whether a step
+    /// was recorded (nothing is when no pixel changed).
+    pub fn end_patch(&mut self, doc: &Document, label: &str, rect: Rect) -> bool {
+        let Some((layer, full_before)) = self.pending.take() else { return false };
         let rect = rect.clamp_to(doc.width, doc.height);
         if rect.is_empty() || layer >= doc.layers.len() || Arc::ptr_eq(&full_before, &doc.layers[layer].pixels) {
-            return;
+            return false;
         }
         // Store only the pixels that really changed: selection moves report the whole layer.
-        let Some(rect) = changed_bounds(&full_before, &doc.layers[layer].pixels, rect) else { return };
+        let Some(rect) = changed_bounds(&full_before, &doc.layers[layer].pixels, rect) else { return false };
         let before = raster::copy_rect(&full_before, rect);
         let after = raster::copy_rect(&doc.layers[layer].pixels, rect);
-        self.push(Step { id: 0, label: label.into(), change: Change::Patch { layer, x: rect.x, y: rect.y, before, after } }, doc);
+        self.push(Step { id: 0, label: label.into(), change: Change::Patch { layer, x: rect.x, y: rect.y, before, after }, tag: None }, doc);
+        true
+    }
+
+    /// Attach what the latest step was made from (see `Step::tag`).
+    pub fn tag_last(&mut self, tag: Box<dyn std::any::Any>) {
+        if let Some(s) = self.undo.last_mut() {
+            s.tag = Some(tag);
+        }
+    }
+
+    /// The tag of the step the next redo would apply (the one just undone).
+    pub fn redo_tag<T: 'static>(&self) -> Option<&T> {
+        self.redo.last()?.tag.as_ref()?.downcast_ref::<T>()
     }
 
     pub fn begin_selection(&mut self, doc: &Document) {
@@ -143,7 +160,7 @@ impl History {
 
     pub fn end_doc(&mut self, doc: &Document, label: &str) {
         if let Some(before) = self.pending_doc.take() {
-            self.push(Step { id: 0, label: label.into(), change: Change::Doc { before, after: Box::new(doc.snapshot()) } }, doc);
+            self.push(Step { id: 0, label: label.into(), change: Change::Doc { before, after: Box::new(doc.snapshot()) }, tag: None }, doc);
         }
     }
 

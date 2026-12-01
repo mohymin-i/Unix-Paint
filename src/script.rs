@@ -269,6 +269,7 @@ impl PaintApp {
             "redo" => self.redo(),
             "resize" => self.resize_image(n(0) as u32, n(1) as u32, n(2), n(3), self.settings.smooth_resize),
             "smoothedges" => self.settings.smooth_edges = !self.settings.smooth_edges,
+            "classiceraser" => self.settings.classic_eraser = !self.settings.classic_eraser,
             "smoothresize" => self.settings.smooth_resize = !self.settings.smooth_resize,
             "tolerance" => self.settings.fill_tolerance = n(0).clamp(0.0, 100.0) as u8,
             "addlayer" => self.add_layer(),

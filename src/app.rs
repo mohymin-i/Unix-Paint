@@ -9,7 +9,7 @@ use crate::raster::{self, Rect};
 use crate::selection::Selection;
 use crate::settings::{Settings, ThemePref};
 use crate::shape_edit::{PendingShape, ShapeParams};
-use crate::text::{TextBox, TextEngine};
+use crate::text::{TextBox, TextEngine, TextRecord};
 use crate::ui::dialogs::Dialog;
 use crate::ui::theme::{self, Palette};
 use egui::{ColorImage, TextureHandle, TextureOptions};
@@ -86,6 +86,9 @@ pub struct PaintApp {
     pub shape: Option<PendingShape>,
     pub selection: Option<Selection>,
     pub text: Option<TextBox>,
+    /// The text of a box brought back by undoing "Draw text", until it is committed or dropped.
+    /// While unchanged, redo puts the drawn text back instead of committing the box anew.
+    restored_text: Option<String>,
     pub text_engine: TextEngine,
     pub dialog: Option<Dialog>,
     pub toast: Option<(String, Instant)>,
@@ -166,6 +169,7 @@ impl PaintApp {
             shape: None,
             selection: None,
             text: None,
+            restored_text: None,
             text_engine,
             dialog: None,
             toast: None,
@@ -293,6 +297,7 @@ impl PaintApp {
     }
 
     pub fn commit_text(&mut self) {
+        self.restored_text = None;
         if let Some(mut t) = self.text.take() {
             let r = Rect::new(t.x.floor() as i32, t.y.floor() as i32, t.w.ceil() as i32 + 2, t.h.ceil() as i32 + 2);
             self.invalidate(r);
@@ -301,11 +306,37 @@ impl PaintApp {
             }
             let bg = self.settings.text.fill_background.then_some(self.settings.secondary);
             let style = self.settings.text.clone();
-            let p = t.render(&mut self.text_engine, &style, self.settings.primary, bg, self.doc.dpi, self.settings.smooth_edges).clone();
+            let color = self.settings.primary;
+            let p = t.render(&mut self.text_engine, &style, color, bg, self.doc.dpi, self.settings.smooth_edges).clone();
             self.history.begin_patch(&self.doc);
             raster::draw_over(self.doc.active_pixels_mut(), &p, t.x.round() as i32, t.y.round() as i32, 1.0);
-            self.history.end_patch(&self.doc, "Draw text", r);
+            if self.history.end_patch(&self.doc, "Draw text", r) {
+                // Undoing this step brings the text back as an editable box.
+                self.history.tag_last(Box::new(t.record(&style, color, bg)));
+            }
         }
+    }
+
+    /// Put a text box that was drawn onto the canvas back up for editing, with the formatting
+    /// and colours it was drawn with.
+    fn reopen_text(&mut self, r: TextRecord) {
+        self.commit_shape();
+        self.commit_selection();
+        if self.tool != Tool::Text {
+            self.prev_tool = self.tool;
+            self.tool = Tool::Text;
+        }
+        self.settings.text = r.style.clone();
+        self.settings.primary = r.color;
+        self.settings.text.fill_background = r.background.is_some();
+        if let Some(bg) = r.background {
+            self.settings.secondary = bg;
+        }
+        let mut t = TextBox::from_record(&r);
+        t.layout(&mut self.text_engine, &self.settings.text, self.doc.dpi);
+        self.restored_text = Some(r.text);
+        self.text = Some(t);
+        self.invalidate_all();
     }
 
     pub fn commit_selection(&mut self) {
@@ -368,6 +399,7 @@ impl PaintApp {
         self.selection = None;
         self.shape = None;
         self.text = None;
+        self.restored_text = None;
         self.stroke = None;
         self.canvas.cancel_interaction();
     }
@@ -535,6 +567,13 @@ impl PaintApp {
         if self.stroke.is_some() {
             return; // mid-stroke: the pending patch would no longer match the layer
         }
+        // Inside a text box, Ctrl+Z first takes back the typing, a word at a time.
+        if let Some(t) = self.text.as_mut() {
+            if t.undo_edit() {
+                self.invalidate_all();
+                return;
+            }
+        }
         if self.shape.is_some() || self.text.is_some() {
             // Discard the uncommitted object, like Paint's first Ctrl+Z.
             if let Some(s) = self.shape.take() {
@@ -543,6 +582,7 @@ impl PaintApp {
             if let Some(t) = self.text.take() {
                 self.invalidate(Rect::new(t.x as i32, t.y as i32, t.w as i32 + 2, t.h as i32 + 2));
             }
+            self.restored_text = None;
             return;
         }
         if let Some(s) = self.selection.take() {
@@ -555,12 +595,26 @@ impl PaintApp {
         let before = (self.doc.width, self.doc.height);
         if self.history.undo(&mut self.doc).is_some() {
             self.after_history(before);
+            // Undoing "Draw text" makes the text editable again instead of losing it.
+            if let Some(r) = self.history.redo_tag::<TextRecord>().cloned() {
+                self.reopen_text(r);
+            }
         }
     }
 
     pub fn redo(&mut self) {
         if self.stroke.is_some() {
             return;
+        }
+        // A text box brought back by undo and left as it was: redo draws it again (dropping the
+        // box) rather than committing it as a new step, which would clear the redo stack.
+        if self.history.redo_tag::<TextRecord>().is_some()
+            && self.text.as_ref().zip(self.restored_text.as_ref()).is_some_and(|(t, orig)| t.text == *orig)
+        {
+            if let Some(t) = self.text.take() {
+                self.invalidate(Rect::new(t.x as i32, t.y as i32, t.w as i32 + 2, t.h as i32 + 2));
+            }
+            self.restored_text = None;
         }
         self.commit_pending();
         let before = (self.doc.width, self.doc.height);

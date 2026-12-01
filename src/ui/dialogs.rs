@@ -623,6 +623,9 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 }
                 ui.label(egui::RichText::new("Brush, calligraphy, marker, shapes and text get soft edges. Off draws hard edges like classic Paint, so the fill bucket leaves no halo.").small().color(pal.text_dim));
                 ui.add_space(4.0);
+                ui.checkbox(&mut app.settings.classic_eraser, "Eraser paints color 2 on the picture");
+                ui.label(egui::RichText::new("Like classic Paint, on the bottom layer when the background is shown. Upper layers, and pictures with a transparent background, are erased to transparency.").small().color(pal.text_dim));
+                ui.add_space(4.0);
                 ui.checkbox(&mut app.settings.smooth_resize, "Smooth resizing and rotation");
                 ui.label(egui::RichText::new("Blends pixels when resizing, stretching, skewing or rotating by an angle. Off keeps pixel art and screenshots sharp.").small().color(pal.text_dim));
                 ui.add_space(10.0);

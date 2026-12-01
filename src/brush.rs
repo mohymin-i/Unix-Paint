@@ -8,7 +8,7 @@
 use crate::color::Rgba;
 use crate::raster::{self, Rect};
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tiny_skia::{
     BlendMode, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8,
     Stroke as SkStroke, Transform,
@@ -233,6 +233,11 @@ pub struct Stroke {
     /// Soft (anti-aliased) edges for the round brush, calligraphy, marker and solid shape media.
     /// The pencil, eraser and airbrush are always hard-edged; textured media are always soft.
     pub anti_alias: bool,
+    /// Cut to transparency when committed (the eraser on a layer) instead of painting.
+    pub erase: bool,
+    /// Colour replacement (classic Paint's right-click eraser): only pixels of the layer that
+    /// have exactly this colour are painted. The layer is as it was when the stroke began.
+    replace: Option<(Arc<Pixmap>, PremultipliedColorU8)>,
 }
 
 impl Stroke {
@@ -253,7 +258,15 @@ impl Stroke {
             bristles,
             dirty: Rect::new(0, 0, 0, 0),
             anti_alias: true,
+            erase: kind == BrushKind::Eraser,
+            replace: None,
         }
+    }
+
+    /// Paint only where `layer` has exactly the colour `from` (the stroke's own colour replaces it).
+    pub fn replace_only(&mut self, layer: Arc<Pixmap>, from: Rgba) {
+        self.erase = false;
+        self.replace = Some((layer, from.premul()));
     }
 
     /// Builder form of setting `anti_alias`.
@@ -263,7 +276,7 @@ impl Stroke {
     }
 
     pub fn is_eraser(&self) -> bool {
-        self.kind == BrushKind::Eraser
+        self.erase
     }
 
     fn aliased(&self) -> bool {
@@ -492,11 +505,12 @@ impl Stroke {
         let hard = self.aliased();
         let cov = self.cov.pixels();
         let out = self.out.pixels_mut();
+        let replace = self.replace.as_ref().filter(|(l, _)| l.pixels().len() == cov.len());
         for y in r.y..r.bottom() {
             for x in r.x..r.right() {
                 let i = (y * w + x) as usize;
                 let k = cov[i].alpha() as f32 / 255.0;
-                if k <= 0.0 {
+                if k <= 0.0 || replace.is_some_and(|(l, from)| l.pixels()[i] != *from) {
                     out[i] = PremultipliedColorU8::TRANSPARENT;
                     continue;
                 }
@@ -676,6 +690,34 @@ mod tests {
         s.finish();
         let n = s.out.pixels().iter().filter(|p| p.alpha() == 255).count();
         assert_eq!(n, 9);
+    }
+
+    #[test]
+    fn replacing_eraser_only_paints_over_colour_1() {
+        let mut layer = raster::filled(20, 10, Rgba::WHITE);
+        for x in 0..10 {
+            for y in 0..10 {
+                layer.pixels_mut()[y * 20 + x] = Rgba::rgb(255, 0, 0).premul();
+            }
+        }
+        let mut s = Stroke::new(BrushKind::Eraser, Rgba::rgb(0, 255, 0), 8.0, 1.0, 20, 10);
+        s.replace_only(Arc::new(layer), Rgba::rgb(255, 0, 0));
+        assert!(!s.is_eraser());
+        s.add_point(2.0, 5.0);
+        s.add_point(18.0, 5.0);
+        s.finish();
+        assert_eq!(raster::get_pixel(&s.out, 5, 5), Some(Rgba::rgb(0, 255, 0)));
+        assert_eq!(raster::get_pixel(&s.out, 15, 5).unwrap().a, 0); // white stays white
+    }
+
+    #[test]
+    fn crisp_brush_has_hard_edges() {
+        let mut s = Stroke::new(BrushKind::Brush, Rgba::BLACK, 9.0, 1.0, 60, 60).smooth(false);
+        s.add_point(5.0, 7.3);
+        s.add_point(51.7, 40.1);
+        s.finish();
+        assert!(s.out.pixels().iter().all(|c| c.alpha() == 0 || c.alpha() == 255));
+        assert!(s.out.pixels().iter().any(|c| c.alpha() == 255));
     }
 
     #[test]
