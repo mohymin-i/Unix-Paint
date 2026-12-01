@@ -37,6 +37,8 @@ pub struct DocState {
     pub active: usize,
     pub background: Rgba,
     pub background_visible: bool,
+    pub dpi: f32,
+    pub monochrome: bool,
 }
 
 impl DocState {
@@ -141,6 +143,8 @@ impl Document {
             active: self.active,
             background: self.background,
             background_visible: self.background_visible,
+            dpi: self.dpi,
+            monochrome: self.monochrome,
         }
     }
 
@@ -151,6 +155,8 @@ impl Document {
         self.active = s.active.min(self.layers.len().saturating_sub(1));
         self.background = s.background;
         self.background_visible = s.background_visible;
+        self.dpi = s.dpi;
+        self.monochrome = s.monochrome;
     }
 
     /// Composite `rect` of the document into a new pixmap of the rect's size.

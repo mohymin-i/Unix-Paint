@@ -193,6 +193,13 @@ pub fn pasteboard_image_data() -> Option<Vec<u8>> {
     image.TIFFRepresentation().map(|d| d.to_vec())
 }
 
+/// A picture file decoded by macOS itself (HEIC, AVIF, ...), as TIFF data.
+pub fn image_file_data(path: &Path) -> Option<Vec<u8>> {
+    let url = NSURL::from_file_path(path)?;
+    let image = NSImage::initWithContentsOfURL(NSImage::alloc(), &url)?;
+    image.TIFFRepresentation().map(|d| d.to_vec())
+}
+
 /// Put a picture on the pasteboard as both PNG and TIFF, so every app finds a format it reads.
 pub fn pasteboard_set_image(png: &[u8], tiff: &[u8]) -> bool {
     let pb = NSPasteboard::generalPasteboard();

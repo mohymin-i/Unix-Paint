@@ -89,6 +89,41 @@ pub struct Settings {
     /// On the bottom layer over a visible background, the eraser paints colour 2 like classic
     /// Paint instead of cutting a transparent hole. Upper layers always erase to transparency.
     pub classic_eraser: bool,
+    /// JPEG quality used when saving, 1-100 (asked for in Save as).
+    pub jpeg_quality: u8,
+    /// Ask before saving in a format that loses layers, transparency, colors or size.
+    pub warn_before_lossy_save: bool,
+    /// Window size (in points) and state when Paint last closed.
+    pub window: Option<WindowState>,
+    /// The tool in use when Paint last closed ("Pencil", "Brush", ...).
+    pub last_tool: Option<String>,
+    /// Page setup, used when printing.
+    pub page: PageSetup,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PageSetup {
+    pub paper: crate::platform::Paper,
+    pub fit: bool,
+    /// Percent of normal size when not fitting to the page.
+    pub scale: f32,
+    pub center_h: bool,
+    pub center_v: bool,
+    pub margin_mm: f32,
+}
+
+impl Default for PageSetup {
+    fn default() -> Self {
+        PageSetup { paper: crate::platform::Paper::for_locale(), fit: true, scale: 100.0, center_h: true, center_v: true, margin_mm: 19.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -144,6 +179,11 @@ impl Default for Settings {
             smooth_resize: false,
             fill_tolerance: 0,
             classic_eraser: true,
+            jpeg_quality: 92,
+            warn_before_lossy_save: true,
+            window: None,
+            last_tool: None,
+            page: PageSetup::default(),
         }
     }
 }
@@ -203,6 +243,17 @@ impl Settings {
         self.recent.truncate(10);
         self.saved_files.truncate(MAX_SAVED_FILES);
         self.fill_tolerance = self.fill_tolerance.min(100);
+        self.jpeg_quality = self.jpeg_quality.clamp(1, 100);
+        self.page.scale = if self.page.scale.is_finite() { self.page.scale.clamp(10.0, 400.0) } else { 100.0 };
+        self.page.margin_mm = if self.page.margin_mm.is_finite() { self.page.margin_mm.clamp(0.0, 50.0) } else { 19.0 };
+        if let Some(w) = &mut self.window {
+            if !(w.width.is_finite() && w.height.is_finite()) {
+                self.window = None;
+            } else {
+                w.width = w.width.clamp(640.0, 16384.0);
+                w.height = w.height.clamp(420.0, 16384.0);
+            }
+        }
     }
 
     /// Fill tolerance as the largest per-channel difference that still counts as a match.

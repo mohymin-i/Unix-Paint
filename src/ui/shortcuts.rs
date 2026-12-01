@@ -7,6 +7,7 @@ use egui::{Key, KeyboardShortcut, Modifiers};
 pub const LIST: &[(&str, &str)] = &[
     ("Ctrl+N", "New"),
     ("Ctrl+O", "Open"),
+    ("Ctrl+Shift+W", "New window"),
     ("Ctrl+S", "Save"),
     ("Ctrl+Shift+S / F12", "Save as"),
     ("Ctrl+P", "Print"),
@@ -85,6 +86,8 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
         app.invert_colors();
     } else if sc(ctx, cmd_shift, Key::N) {
         app.clear_image();
+    } else if sc(ctx, cmd_shift, Key::W) {
+        app.new_window();
     } else if sc(ctx, cmd, Key::N) {
         app.request(After::New);
     } else if sc(ctx, cmd, Key::O) {

@@ -20,7 +20,18 @@ pub enum Dialog {
     RenameLayer { index: usize, name: String },
     /// Saving a picture opened from disk: save a copy or replace the original?
     SaveChoice(SaveChoice),
+    /// Before writing: JPEG quality, and what the chosen format will lose.
+    SaveOptions(SaveOptionsState),
     Settings,
+}
+
+pub struct SaveOptionsState {
+    pub job: crate::app::SaveJob,
+    pub quality: u8,
+    pub ask_quality: bool,
+    pub notes: Vec<String>,
+    pub offer_project: bool,
+    pub dont_warn: bool,
 }
 
 pub struct SaveChoice {
@@ -64,9 +75,14 @@ pub struct ColorState {
 }
 
 pub struct PrintState {
+    /// Page setup only (File → Print → Page setup): no printer or copies, OK saves the setup.
+    pub setup_only: bool,
     pub printers: Vec<String>,
+    /// Printers are listed on a worker thread (`lpstat` can be slow); this delivers them.
+    pub printers_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     pub printer: usize,
     pub copies: u32,
+    pub paper: crate::platform::Paper,
     pub landscape: bool,
     pub fit: bool,
     pub scale: f32,
@@ -109,21 +125,55 @@ impl Dialog {
         Dialog::SaveChoice(SaveChoice { as_copy: app.settings.save_edits_as_copy, stem, ext, dont_ask: false, after })
     }
 
+    pub fn save_options(app: &PaintApp, job: crate::app::SaveJob, notes: Vec<String>, ask_quality: bool) -> Dialog {
+        let offer_project = job.format != crate::io::Format::Project && app.doc.layers.len() > 1;
+        Dialog::SaveOptions(SaveOptionsState { job, quality: app.settings.jpeg_quality, ask_quality, notes, offer_project, dont_warn: false })
+    }
+
     pub fn print(app: &PaintApp) -> Dialog {
-        let printers = crate::platform::list_printers();
-        let w = app.doc.width as f32;
-        let h = app.doc.height as f32;
-        Dialog::Print(PrintState {
-            printers,
+        Dialog::Print(PrintState::new(app, false))
+    }
+
+    pub fn page_setup(app: &PaintApp) -> Dialog {
+        Dialog::Print(PrintState::new(app, true))
+    }
+}
+
+impl PrintState {
+    fn new(app: &PaintApp, setup_only: bool) -> Self {
+        let printers_rx = (!setup_only).then(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::platform::list_printers());
+            });
+            rx
+        });
+        let pg = &app.settings.page;
+        PrintState {
+            setup_only,
+            printers: Vec::new(),
+            printers_rx,
             printer: 0,
             copies: 1,
-            landscape: w > h,
-            fit: true,
-            scale: 100.0,
-            center_h: true,
-            center_v: true,
-            margin_mm: 19.0,
-        })
+            paper: pg.paper,
+            landscape: app.doc.width > app.doc.height,
+            fit: pg.fit,
+            scale: pg.scale,
+            center_h: pg.center_h,
+            center_v: pg.center_v,
+            margin_mm: pg.margin_mm,
+        }
+    }
+
+    fn page_setup(&self) -> crate::settings::PageSetup {
+        crate::settings::PageSetup {
+            paper: self.paper,
+            fit: self.fit,
+            scale: self.scale,
+            center_h: self.center_h,
+            center_v: self.center_v,
+            margin_mm: self.margin_mm,
+        }
     }
 }
 
@@ -256,9 +306,11 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
             }
             Dialog::Properties(p) => {
                 title(ui, "Image properties");
-                ui.label(egui::RichText::new(format!("Resolution: {:.0} DPI", p.dpi)).color(pal.text_dim));
-                ui.add_space(6.0);
                 egui::Grid::new("props").spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+                    ui.label("Resolution");
+                    ui.add(egui::DragValue::new(&mut p.dpi).range(1.0..=9600.0).fixed_decimals(0).suffix(" DPI"))
+                        .on_hover_text("Dots per inch: how large the picture prints, and the size in inches or centimeters.");
+                    ui.end_row();
                     ui.label("Units");
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut p.units, Units::Inches, "Inches");
@@ -303,8 +355,10 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                     let (w, h) = (p.w_px as u32, p.h_px as u32);
                     let mono = p.mono;
                     let transparent = p.transparent;
-                    if (w, h) != (app.doc.width, app.doc.height) || mono != app.doc.monochrome || transparent == app.doc.background_visible {
+                    let dpi = p.dpi.round().clamp(1.0, 9600.0);
+                    if (w, h) != (app.doc.width, app.doc.height) || mono != app.doc.monochrome || transparent == app.doc.background_visible || dpi != app.doc.dpi {
                         app.history.doc_edit(&mut app.doc, "Properties", |d| {
+                            d.dpi = dpi;
                             d.resize_canvas(w, h);
                             d.background_visible = !transparent;
                             if mono && !d.monochrome {
@@ -467,21 +521,42 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 }
             }
             Dialog::Print(p) => {
-                title(ui, "Print");
-                egui::Grid::new("print").spacing(vec2(12.0, 8.0)).show(ui, |ui| {
-                    ui.label("Printer");
-                    if p.printers.is_empty() {
-                        ui.label(egui::RichText::new("No printers found (CUPS)").color(pal.text_dim));
-                    } else {
-                        egui::ComboBox::from_id_salt("printer").selected_text(p.printers[p.printer].clone()).show_ui(ui, |ui| {
-                            for (i, n) in p.printers.iter().enumerate() {
-                                ui.selectable_value(&mut p.printer, i, n);
-                            }
-                        });
+                title(ui, if p.setup_only { "Page setup" } else { "Print" });
+                if let Some(rx) = &p.printers_rx {
+                    match rx.try_recv() {
+                        Ok(list) => {
+                            p.printers = list;
+                            p.printers_rx = None;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => p.printers_rx = None,
                     }
-                    ui.end_row();
-                    ui.label("Copies");
-                    ui.add(egui::DragValue::new(&mut p.copies).range(1..=99));
+                }
+                egui::Grid::new("print").spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+                    if !p.setup_only {
+                        ui.label("Printer");
+                        if p.printers_rx.is_some() {
+                            ui.label(egui::RichText::new("Looking for printers…").color(pal.text_dim));
+                        } else if p.printers.is_empty() {
+                            ui.label(egui::RichText::new("No printers found (CUPS)").color(pal.text_dim));
+                        } else {
+                            egui::ComboBox::from_id_salt("printer").selected_text(p.printers[p.printer].clone()).show_ui(ui, |ui| {
+                                for (i, n) in p.printers.iter().enumerate() {
+                                    ui.selectable_value(&mut p.printer, i, n);
+                                }
+                            });
+                        }
+                        ui.end_row();
+                        ui.label("Copies");
+                        ui.add(egui::DragValue::new(&mut p.copies).range(1..=99));
+                        ui.end_row();
+                    }
+                    ui.label("Paper");
+                    egui::ComboBox::from_id_salt("paper").selected_text(p.paper.name()).show_ui(ui, |ui| {
+                        for paper in crate::platform::Paper::ALL {
+                            ui.selectable_value(&mut p.paper, paper, paper.name());
+                        }
+                    });
                     ui.end_row();
                     ui.label("Orientation");
                     ui.horizontal(|ui| {
@@ -510,24 +585,26 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 });
                 ui.add_space(6.0);
                 print_preview(ui, app, p);
-                let (ok, cancel) = footer(ui, "Print");
+                let (ok, cancel) = footer(ui, if p.setup_only { "OK" } else { "Print" });
                 if ok {
                     keep = false;
-                    let printer = p.printers.get(p.printer).cloned();
-                    let opts = crate::platform::PrintOptions {
-                        printer,
-                        copies: p.copies,
-                        landscape: p.landscape,
-                        fit: p.fit,
-                        scale: p.scale,
-                        center_h: p.center_h,
-                        center_v: p.center_v,
-                        margin_mm: p.margin_mm,
-                    };
-                    app.commit_pending();
-                    match crate::platform::print(&app.doc.flatten(), &app.doc.title(), app.doc.dpi, &opts) {
-                        Ok(()) => app.notify("Sent to the printer."),
-                        Err(e) => app.error(format!("Couldn't print.\n{e:#}")),
+                    // Paint remembers the page setup between prints.
+                    app.settings.page = p.page_setup();
+                    app.persist_settings();
+                    if !p.setup_only {
+                        let opts = crate::platform::PrintOptions {
+                            printer: p.printers.get(p.printer).cloned(),
+                            paper: p.paper,
+                            copies: p.copies,
+                            landscape: p.landscape,
+                            fit: p.fit,
+                            scale: p.scale,
+                            center_h: p.center_h,
+                            center_v: p.center_v,
+                            margin_mm: p.margin_mm,
+                        };
+                        app.commit_pending();
+                        app.print_in_background(opts);
                     }
                 } else if cancel {
                     keep = false;
@@ -593,12 +670,80 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                         app.persist_settings();
                     }
                     let after = c.after.take();
+                    // Both paths may stop at the format warning, which then carries `after` on.
                     let saved = if save_as {
-                        app.save_as(None)
+                        app.save_as_then(None, after.clone())
                     } else {
                         // `save_then` only opens this dialog for formats it can write.
                         let f = crate::io::Format::from_path(&original).unwrap_or(crate::io::Format::Png);
-                        if c.as_copy { app.save_copy(&target, f) } else { app.save_to(&original, f) }
+                        if c.as_copy {
+                            app.save_copy(&target, f, after.clone())
+                        } else {
+                            app.save_job(crate::app::SaveJob::new(original.clone(), f, after.clone()), false)
+                        }
+                    };
+                    if let (true, Some(a)) = (saved, after) {
+                        app.proceed(a);
+                    }
+                }
+            }
+            Dialog::SaveOptions(o) => {
+                let name = o.job.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                title(ui, &format!("Save as {}", o.job.format.label()));
+                ui.label(egui::RichText::new(name).color(pal.text_dim));
+                ui.add_space(6.0);
+                if o.ask_quality {
+                    ui.label(egui::RichText::new("Quality").strong());
+                    let mut q = o.quality as f32;
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut q, 1.0..=100.0).show_value(false));
+                        ui.add(egui::DragValue::new(&mut q).range(1.0..=100.0).suffix(" %"));
+                    });
+                    o.quality = q.round().clamp(1.0, 100.0) as u8;
+                    ui.label(egui::RichText::new("Higher quality keeps more detail but makes a larger file. 90 % suits most photos; 100 % for screenshots with text.").small().color(pal.text_dim));
+                    ui.add_space(8.0);
+                }
+                for n in &o.notes {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(ic::WARNING).color(Color32::from_rgb(220, 140, 40)));
+                        ui.label(n.as_str());
+                    });
+                }
+                if !o.notes.is_empty() {
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut o.dont_warn, "Don't warn me about this again");
+                }
+                ui.add_space(10.0);
+                let (mut save, mut as_project) = (false, false);
+                button_row(ui, |ui| {
+                    if ui.add(egui::Button::new("Cancel").min_size(vec2(90.0, 30.0))).clicked() {
+                        keep = false;
+                    }
+                    if o.offer_project && ui.add(egui::Button::new("Save as Paint project…").min_size(vec2(90.0, 30.0))).clicked() {
+                        as_project = true;
+                    }
+                    let b = egui::Button::new(egui::RichText::new("Save").color(on_accent(&pal))).fill(pal.accent).min_size(vec2(90.0, 30.0));
+                    if ui.add(b).clicked() {
+                        save = true;
+                    }
+                });
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    save = true;
+                }
+                if save || as_project {
+                    keep = false;
+                    if o.dont_warn {
+                        app.settings.warn_before_lossy_save = false;
+                    }
+                    if o.ask_quality {
+                        app.settings.jpeg_quality = o.quality;
+                    }
+                    app.persist_settings();
+                    let after = o.job.after.take();
+                    let saved = if as_project {
+                        app.save_as_then(Some(crate::io::Format::Project), after.clone())
+                    } else {
+                        app.finish_save(&o.job, false)
                     };
                     if let (true, Some(a)) = (saved, after) {
                         app.proceed(a);
@@ -613,6 +758,12 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 ui.checkbox(&mut app.settings.ask_before_saving, "Ask before saving an opened picture");
                 ui.label(egui::RichText::new("Offers the choice between saving a copy and replacing the original.").small().color(pal.text_dim));
+                ui.add_space(4.0);
+                ui.checkbox(&mut app.settings.warn_before_lossy_save, "Warn before a format loses layers, transparency or colors");
+                ui.horizontal(|ui| {
+                    ui.label("JPEG quality");
+                    ui.add(egui::DragValue::new(&mut app.settings.jpeg_quality).range(1..=100).suffix(" %"));
+                });
                 ui.add_space(10.0);
                 ui.label(egui::RichText::new("Drawing").strong());
                 if ui.checkbox(&mut app.settings.smooth_edges, "Smooth edges (anti-aliasing)").changed() {
@@ -677,7 +828,8 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
 
 fn print_preview(ui: &mut Ui, app: &mut PaintApp, p: &PrintState) {
     let pal = app.palette;
-    let (pw, ph): (f32, f32) = if p.landscape { (297.0, 210.0) } else { (210.0, 297.0) };
+    let (w, h) = p.paper.size_mm();
+    let (pw, ph): (f32, f32) = if p.landscape { (h, w) } else { (w, h) };
     let k = 150.0 / pw.max(ph);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 160.0), Sense::hover());
     let page = egui::Rect::from_center_size(r.center(), vec2(pw * k, ph * k));

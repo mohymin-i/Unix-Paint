@@ -240,6 +240,77 @@ pub fn clipboard_image_via_tools() -> Option<Vec<u8>> {
     None
 }
 
+/// Encoded picture data (PNG or TIFF) for a file the `image` crate can't decode (HEIC, AVIF),
+/// from the system: ImageIO on macOS; on Linux, libheif's `heif-convert`, libavif's `avifdec`
+/// or ImageMagick when one is installed.
+pub fn decode_with_system(path: &std::path::Path) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        return crate::macos::image_file_data(path);
+    }
+    #[allow(unreachable_code)]
+    {
+        let input = path.to_string_lossy().into_owned();
+        let t = std::time::Duration::from_secs(30);
+        for tool in ["magick", "convert"] {
+            if have(tool) {
+                if let Some(png) = capture(tool, &[&format!("{input}[0]"), "png:-"], t) {
+                    return Some(png);
+                }
+            }
+        }
+        let out = std::env::temp_dir().join(format!("unix-paint-decode-{}.png", std::process::id()));
+        let out_s = out.to_string_lossy().into_owned();
+        for tool in ["heif-convert", "avifdec"] {
+            if have(tool) && capture_status(tool, &[&input, &out_s], t) {
+                let data = std::fs::read(&out).ok();
+                let _ = std::fs::remove_file(&out);
+                if data.is_some() {
+                    return data;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Run a command to completion (or until `timeout`) and report whether it succeeded.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn capture_status(cmd: &str, args: &[&str], timeout: std::time::Duration) -> bool {
+    use std::process::Stdio;
+    let Ok(mut child) = Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Start another Paint window (a separate process), optionally opening `file` in it. Paint
+/// holds one picture per window, so this is how several pictures are open at once.
+pub fn open_new_window(file: Option<&std::path::Path>) -> Result<()> {
+    let exe = std::env::current_exe().context("finding the Paint program")?;
+    let mut cmd = Command::new(exe);
+    if let Some(f) = file {
+        cmd.arg(f);
+    }
+    let mut child = cmd.spawn().context("starting a new Paint window")?;
+    // Reap it when it exits so it doesn't linger as a zombie process.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 pub fn list_printers() -> Vec<String> {
     let Ok(out) = Command::new("lpstat").arg("-e").output() else { return vec![] };
     let mut v: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
@@ -256,8 +327,54 @@ pub fn list_printers() -> Vec<String> {
     v
 }
 
+/// Paper sizes offered for printing, by their CUPS media names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Paper {
+    A3,
+    A4,
+    A5,
+    Letter,
+    Legal,
+    Tabloid,
+}
+
+impl Paper {
+    pub const ALL: [Paper; 6] = [Paper::A4, Paper::Letter, Paper::Legal, Paper::A3, Paper::A5, Paper::Tabloid];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Paper::A3 => "A3",
+            Paper::A4 => "A4",
+            Paper::A5 => "A5",
+            Paper::Letter => "Letter",
+            Paper::Legal => "Legal",
+            Paper::Tabloid => "Tabloid",
+        }
+    }
+
+    /// Portrait width and height in millimetres.
+    pub fn size_mm(self) -> (f32, f32) {
+        match self {
+            Paper::A3 => (297.0, 420.0),
+            Paper::A4 => (210.0, 297.0),
+            Paper::A5 => (148.0, 210.0),
+            Paper::Letter => (215.9, 279.4),
+            Paper::Legal => (215.9, 355.6),
+            Paper::Tabloid => (279.4, 431.8),
+        }
+    }
+
+    /// Letter in the US and Canada (and a few others), A4 elsewhere, from the locale.
+    pub fn for_locale() -> Paper {
+        let loc = ["LC_PAPER", "LC_ALL", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty())).unwrap_or_default();
+        let letter = ["_US", "_CA", "_MX", "_PH", "_CL", "_CO", "_VE"].iter().any(|c| loc.contains(c));
+        if letter { Paper::Letter } else { Paper::A4 }
+    }
+}
+
 pub struct PrintOptions {
     pub printer: Option<String>,
+    pub paper: Paper,
     pub copies: u32,
     pub landscape: bool,
     pub fit: bool,
@@ -290,6 +407,7 @@ pub fn print(p: &Pixmap, title: &str, dpi: f32, o: &PrintOptions) -> Result<()> 
         args.push(d.clone());
     }
     for opt in [
+        format!("media={}", o.paper.name()),
         // CUPS knows "landscape" but not "portrait"; orientation-requested=3 is portrait.
         if o.landscape { "landscape".to_string() } else { "orientation-requested=3".to_string() },
         if o.fit { "fit-to-page".to_string() } else { format!("ppi={}", (dpi * 100.0 / o.scale.max(1.0)).round()) },

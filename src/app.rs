@@ -30,6 +30,14 @@ pub enum Tool {
 }
 
 impl Tool {
+    pub const ALL: [Tool; 9] =
+        [Tool::Select, Tool::Pencil, Tool::Fill, Tool::Text, Tool::Eraser, Tool::Picker, Tool::Magnifier, Tool::Brush, Tool::Shape];
+
+    /// The tool saved in settings by its `Debug` name.
+    pub fn from_saved(name: &str) -> Option<Tool> {
+        Tool::ALL.into_iter().find(|t| format!("{t:?}") == name)
+    }
+
     pub fn name(self, s: &Settings) -> String {
         match self {
             Tool::Select => if s.free_form_select { "Free-form selection" } else { "Rectangular selection" }.into(),
@@ -121,6 +129,8 @@ pub struct PaintApp {
     pub pending_theme: Option<ThemePref>,
     /// Don't persist settings (scripted runs).
     ephemeral: bool,
+    /// Work running on other threads (printing): its result, and the message on success.
+    background: Vec<(std::sync::mpsc::Receiver<Result<(), String>>, String)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -158,12 +168,20 @@ impl PaintApp {
         };
         let palette = theme::palette(dark);
         theme::apply(&cc.egui_ctx, &palette);
+        // Start with the tool that was in use last time (not the picker or magnifier, which
+        // hand back to the previous tool after one click).
+        let tool = settings
+            .last_tool
+            .as_deref()
+            .and_then(Tool::from_saved)
+            .filter(|t| !matches!(t, Tool::Picker | Tool::Magnifier))
+            .unwrap_or(Tool::Pencil);
         let mut app = PaintApp {
             doc: Document::new(settings.new_width, settings.new_height),
             history: History::default(),
             settings,
-            tool: Tool::Pencil,
-            prev_tool: Tool::Pencil,
+            tool,
+            prev_tool: tool,
             zoom: 1.0,
             stroke: None,
             shape: None,
@@ -198,6 +216,7 @@ impl PaintApp {
             script,
             pending_theme: None,
             ephemeral,
+            background: Vec::new(),
         };
         if let Some(f) = file {
             app.open_path(&f);
@@ -441,6 +460,9 @@ impl PaintApp {
                 // A file this app saved earlier (and nobody changed since) saves in place again.
                 doc.saved_here = self.settings.saved_by_us(p);
                 self.doc = doc;
+                if io::Format::from_path(p) == Some(Format::Gif) && io::is_animated_gif(p) {
+                    self.notify("This GIF is animated: only its first frame was opened, and saving keeps only that frame.");
+                }
                 self.history.clear();
                 self.settings.add_recent(p.to_path_buf());
                 self.invalidate_all();
@@ -458,43 +480,44 @@ impl PaintApp {
     }
 
     /// Save, then carry on with `after` (from the "save changes?" prompt). Returns true when the
-    /// document was saved now; false when it wasn't, or when the copy-or-replace dialog opened
-    /// instead (that dialog runs `after` itself once it has saved).
+    /// document was saved now; false when it wasn't, or when a dialog opened instead (the
+    /// copy-or-replace choice, or a warning about what the format loses), which runs `after`
+    /// itself once it has saved.
     pub fn save_then(&mut self, after: Option<After>) -> bool {
         self.commit_pending();
-        let Some(p) = self.doc.path.clone() else { return self.save_as(None) };
+        let Some(p) = self.doc.path.clone() else { return self.save_as_then(None, after) };
         match Format::from_path(&p) {
-            // Our own file (saved this session) or a Paint project: save in place.
-            Some(f) if self.doc.saved_here || f == Format::Project => self.save_to(&p, f),
+            // Our own file (saved this session or earlier) or a Paint project: save in place.
+            Some(f) if self.doc.saved_here || f == Format::Project => self.save_job(SaveJob::new(p, f, after), false),
             // A picture opened from disk: keep the original unless told otherwise.
             Some(f) => {
                 if self.settings.ask_before_saving {
                     self.dialog = Some(Dialog::save_choice(self, after));
                     false
                 } else if self.settings.save_edits_as_copy {
-                    self.save_copy(&p.with_file_name(copy_name(&p)), f)
+                    self.save_copy(&p.with_file_name(copy_name(&p)), f, after)
                 } else {
-                    self.save_to(&p, f)
+                    self.save_job(SaveJob::new(p, f, after), false)
                 }
             }
             // A picture opened from a read-only format (TGA, PNM, QOI) can't be written back
             // under its own name, so ask for a new one instead of mislabelling a PNG.
-            None => self.save_as(None),
+            None => self.save_as_then(None, after),
         }
     }
 
     /// Write the picture to `copy`, leaving the opened file untouched; editing continues on the copy.
-    pub fn save_copy(&mut self, copy: &Path, f: Format) -> bool {
-        let original = self.doc.title();
-        if !self.save_to(copy, f) {
-            return false;
-        }
-        let name = copy.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.notify(format!("Saved a copy as “{name}”. “{original}” is unchanged."));
-        true
+    pub fn save_copy(&mut self, copy: &Path, f: Format, after: Option<After>) -> bool {
+        let mut job = SaveJob::new(copy.to_path_buf(), f, after);
+        job.copy_of = Some(self.doc.title());
+        self.save_job(job, false)
     }
 
     pub fn save_as(&mut self, format: Option<Format>) -> bool {
+        self.save_as_then(format, None)
+    }
+
+    pub fn save_as_then(&mut self, format: Option<Format>, after: Option<After>) -> bool {
         self.commit_pending();
         let fmt = format.unwrap_or_else(|| {
             self.doc.path.as_deref().and_then(Format::from_path).unwrap_or(if self.doc.layers.len() > 1 { Format::Project } else { Format::Png })
@@ -522,20 +545,61 @@ impl PaintApp {
                 fmt
             }
         };
-        self.save_to(&path, f)
+        // Choosing JPEG in Save as is when its quality is asked for.
+        self.save_job(SaveJob::new(path, f, after), true)
     }
 
+    /// What saving in format `f` would lose, in words (empty when nothing is lost).
+    pub fn save_losses(&self, f: Format) -> Vec<String> {
+        let mut v = Vec::new();
+        if !f.supports_layers() && self.doc.layers.len() > 1 {
+            v.push(format!("The {} layers will be flattened into one picture. Save as a Paint project to keep them.", self.doc.layers.len()));
+        }
+        if !f.supports_alpha() && !self.doc.background_visible {
+            v.push("This format has no transparency: see-through areas become white.".into());
+        }
+        if f == Format::Gif {
+            v.push("GIF pictures have at most 256 colors, so other colors are approximated.".into());
+        }
+        if f == Format::Ico && self.doc.width.max(self.doc.height) > 256 {
+            v.push(format!("Icons are at most 256 × 256 pixels, so this {} × {} picture will be scaled down.", self.doc.width, self.doc.height));
+        }
+        v
+    }
+
+    /// Save `job`, first asking when the format loses something (layers, transparency, colors,
+    /// size) and the user wants to be warned, or for the JPEG quality when `ask_quality`.
+    /// Returns true when it was saved now; false if it failed or a dialog took over.
+    pub fn save_job(&mut self, job: SaveJob, ask_quality: bool) -> bool {
+        let notes = self.save_losses(job.format);
+        let ask_quality = ask_quality && job.format == Format::Jpeg;
+        if ask_quality || (!notes.is_empty() && self.settings.warn_before_lossy_save) {
+            self.dialog = Some(Dialog::save_options(self, job, notes, ask_quality));
+            return false;
+        }
+        self.finish_save(&job, true)
+    }
+
+    /// Write `job` now. `toast_losses` reports what the format dropped (when nobody was asked).
+    pub fn finish_save(&mut self, job: &SaveJob, toast_losses: bool) -> bool {
+        let losses = if toast_losses { self.save_losses(job.format) } else { Vec::new() };
+        if !self.save_to(&job.path, job.format) {
+            return false;
+        }
+        let name = job.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(original) = &job.copy_of {
+            self.notify(format!("Saved a copy as “{name}”. “{original}” is unchanged."));
+        } else if let Some(first) = losses.first() {
+            self.notify(format!("Saved “{name}”. {first}"));
+        }
+        true
+    }
+
+    /// Write the document to `path` as `f`, with no questions asked.
     pub fn save_to(&mut self, path: &Path, f: Format) -> bool {
-        let flattened = !f.supports_layers() && self.doc.layers.len() > 1;
-        let lost_alpha = !f.supports_alpha() && !self.doc.background_visible;
-        match io::save(&self.doc, path, f) {
+        let opts = io::SaveOptions { jpeg_quality: self.settings.jpeg_quality };
+        match io::save_with(&self.doc, path, f, &opts) {
             Ok(()) => {
-                match (flattened, lost_alpha) {
-                    (true, true) => self.notify("Layers were flattened and transparency was replaced with white in the saved file."),
-                    (true, false) => self.notify("Layers were flattened in the saved file. Save as a Paint project to keep them."),
-                    (false, true) => self.notify("Transparency is not supported by this format and was replaced with white."),
-                    (false, false) => {}
-                }
                 self.doc.path = Some(path.to_path_buf());
                 self.doc.saved_here = true;
                 self.doc.file_size = std::fs::metadata(path).ok().map(|m| m.len());
@@ -1212,8 +1276,100 @@ impl PaintApp {
         }
     }
 
+    /// Keep the window size, maximised state and current tool in the settings, so the next
+    /// start looks the same.
+    fn remember_window(&mut self, ctx: &egui::Context) {
+        let (inner, maximized, fullscreen, minimized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.maximized.unwrap_or(false), v.fullscreen.unwrap_or(false), v.minimized.unwrap_or(false))
+        });
+        if let Some(r) = inner.filter(|_| !fullscreen && !minimized) {
+            let w = match self.settings.window {
+                // Keep the size from before maximising, so un-maximising next time restores it.
+                Some(old) if maximized => crate::settings::WindowState { maximized, ..old },
+                _ => crate::settings::WindowState { width: r.width(), height: r.height(), maximized },
+            };
+            self.settings.window = Some(w);
+        }
+        let t = if matches!(self.tool, Tool::Picker | Tool::Magnifier) { self.prev_tool } else { self.tool };
+        let name = format!("{t:?}");
+        if self.settings.last_tool.as_deref() != Some(name.as_str()) {
+            self.settings.last_tool = Some(name);
+        }
+    }
+
+    /// Open more pictures than this window can hold: each extra one gets its own window.
+    fn open_extra_windows(&mut self, files: impl IntoIterator<Item = PathBuf>) {
+        for f in files {
+            if let Err(e) = crate::platform::open_new_window(Some(&f)) {
+                self.error(format!("Couldn't open {} in a new window.\n{e:#}", f.display()));
+                break;
+            }
+        }
+    }
+
+    /// Print the picture as it is now, without freezing the window while CUPS takes the job.
+    pub fn print_in_background(&mut self, opts: crate::platform::PrintOptions) {
+        let mut flat = self.doc.flatten();
+        if self.doc.monochrome {
+            raster::to_monochrome(&mut flat);
+        }
+        let (title, dpi) = (self.doc.title(), self.doc.dpi);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = crate::platform::print(&flat, &title, dpi, &opts).map_err(|e| format!("Couldn't print.\n{e:#}"));
+            let _ = tx.send(r);
+        });
+        self.background.push((rx, "Sent to the printer.".into()));
+        self.notify("Printing…");
+    }
+
+    /// Report work that finished on other threads.
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        let mut done = Vec::new();
+        self.background.retain(|(rx, ok)| match rx.try_recv() {
+            Ok(r) => {
+                done.push(r.map(|_| ok.clone()));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        });
+        for r in done {
+            match r {
+                Ok(msg) => self.notify(msg),
+                Err(e) => self.error(e),
+            }
+        }
+        if !self.background.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+
+    pub fn new_window(&mut self) {
+        if let Err(e) = crate::platform::open_new_window(None) {
+            self.error(format!("Couldn't open a new window.\n{e:#}"));
+        }
+    }
+
     fn window_title(&self) -> String {
         format!("{}{} - Paint", if self.history.is_dirty() { "*" } else { "" }, self.doc.title())
+    }
+}
+
+/// A save that may have to stop and ask first (see `PaintApp::save_job`).
+pub struct SaveJob {
+    pub path: PathBuf,
+    pub format: Format,
+    /// What the "save changes?" prompt was about to do once saved.
+    pub after: Option<After>,
+    /// Saving a copy of this (the opened picture's name), for the confirmation message.
+    pub copy_of: Option<String>,
+}
+
+impl SaveJob {
+    pub fn new(path: PathBuf, format: Format, after: Option<After>) -> Self {
+        SaveJob { path, format, after, copy_of: None }
     }
 }
 
@@ -1290,10 +1446,12 @@ impl eframe::App for PaintApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
-            // Paint holds one picture at a time, so only the first of several files opens. Files
-            // that arrive while a dialog is up wait in the queue until it closes.
+            // A window holds one picture: the first file opens here, any others in new windows.
+            // Files that arrive while a dialog is up wait in the queue until it closes.
             if self.dialog.is_none() {
-                if let Some(p) = crate::macos::take_open_requests().into_iter().next() {
+                let mut files = crate::macos::take_open_requests().into_iter();
+                if let Some(p) = files.next() {
+                    self.open_extra_windows(files);
                     self.request(After::Open(Some(p)));
                 }
             }
@@ -1302,6 +1460,10 @@ impl eframe::App for PaintApp {
         if self.script.as_ref().is_some_and(|s| s.finished) {
             self.allow_close = true;
         }
+        if !self.ephemeral {
+            self.remember_window(ctx);
+        }
+        self.poll_background(ctx);
         if self.allow_close {
             self.persist_settings();
             io::clipboard_shutdown();
@@ -1319,7 +1481,12 @@ impl eframe::App for PaintApp {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });
-        if let Some(p) = dropped.into_iter().next() {
+        let mut dropped = dropped.into_iter();
+        if let Some(p) = dropped.next() {
+            let extra: Vec<PathBuf> = dropped.collect();
+            if !extra.is_empty() && !ctx.input(|i| i.modifiers.command) {
+                self.open_extra_windows(extra);
+            }
             if ctx.input(|i| i.modifiers.command) {
                 match io::load_pixmap(&p) {
                     Ok(px) => self.paste_pixmap(px),

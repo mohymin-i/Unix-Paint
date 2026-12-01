@@ -66,14 +66,125 @@ impl Format {
     }
 }
 
-pub const OPEN_EXTENSIONS: &[&str] =
-    &["png", "jpg", "jpeg", "jpe", "jfif", "bmp", "dib", "rle", "gif", "tif", "tiff", "webp", "ico", "tga", "pnm", "pbm", "pgm", "ppm", "pam", "qoi", "paint"];
+pub const OPEN_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "jpe", "jfif", "bmp", "dib", "rle", "gif", "tif", "tiff", "webp", "ico", "tga", "pnm", "pbm", "pgm",
+    "ppm", "pam", "qoi", "svg", "svgz", "heic", "heif", "avif", "paint",
+];
+
+/// Settings that affect how a picture is written.
+#[derive(Clone, Copy, Debug)]
+pub struct SaveOptions {
+    /// JPEG quality, 1-100.
+    pub jpeg_quality: u8,
+}
+
+impl Default for SaveOptions {
+    fn default() -> Self {
+        SaveOptions { jpeg_quality: 92 }
+    }
+}
+
+fn extension(path: &Path) -> String {
+    path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
 
 /// Decode a picture file, honouring the EXIF orientation (photos from phones and cameras).
 fn decode(path: &Path) -> Result<Pixmap> {
     let invalid = format!("{} is not a valid picture, or its format is not supported.", path.display());
+    match extension(path).as_str() {
+        "svg" | "svgz" => return decode_svg(path),
+        // HEIC and AVIF decoders are C libraries; the system's own decoder is used instead.
+        "heic" | "heif" | "avif" => {
+            let data = crate::platform::decode_with_system(path).ok_or_else(|| {
+                anyhow!(
+                    "{} can't be opened: {}",
+                    path.display(),
+                    if cfg!(target_os = "macos") {
+                        "macOS couldn't read it."
+                    } else {
+                        "install libheif (heif-convert), libavif (avifdec) or ImageMagick to open HEIC and AVIF pictures."
+                    }
+                )
+            })?;
+            return decode_bytes(&data).with_context(|| invalid.clone());
+        }
+        _ => {}
+    }
     let reader = image::ImageReader::open(path).with_context(|| format!("Can't open {}", path.display()))?;
     decode_reader(reader, &invalid)
+}
+
+/// Rasterise an SVG drawing at its own size (Paint is a bitmap editor; the result is pixels).
+fn decode_svg(path: &Path) -> Result<Pixmap> {
+    use std::sync::{Arc, OnceLock};
+    static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    let data = std::fs::read(path).with_context(|| format!("Can't open {}", path.display()))?;
+    let fontdb = FONTS
+        .get_or_init(|| {
+            let mut db = resvg::usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        })
+        .clone();
+    let opt = resvg::usvg::Options { resources_dir: path.parent().map(Path::to_path_buf), fontdb, ..Default::default() };
+    let tree = resvg::usvg::Tree::from_data(&data, &opt).map_err(|e| anyhow!("{} is not a valid SVG drawing ({e}).", path.display()))?;
+    let size = tree.size();
+    let max = crate::doc::MAX_DIM as f32;
+    let k = (max / size.width()).min(max / size.height()).min(1.0);
+    let (w, h) = ((size.width() * k).ceil().max(1.0) as u32, (size.height() * k).ceil().max(1.0) as u32);
+    let mut p = raster::new_pixmap(w, h);
+    resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut p.as_mut());
+    Ok(p)
+}
+
+/// Resolution stored in a PNG (pHYs), JPEG (JFIF density) or BMP header, in dots per inch.
+pub fn sniff_dpi(head: &[u8]) -> Option<f32> {
+    let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let dpi = if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut i = 8;
+        let mut found = None;
+        while i + 8 <= head.len() {
+            let len = be32(&head[i..]) as usize;
+            let kind = &head[i + 4..i + 8];
+            if kind == b"pHYs" && len == 9 && i + 17 <= head.len() {
+                let d = &head[i + 8..];
+                // Unit 1 = per metre; unit 0 only gives the aspect ratio.
+                if d[8] == 1 {
+                    found = Some(be32(d) as f32 * 0.0254);
+                }
+                break;
+            }
+            if kind == b"IDAT" {
+                break;
+            }
+            i += 12 + len;
+        }
+        found
+    } else if head.starts_with(&[0xFF, 0xD8]) {
+        // APP0 "JFIF\0": version (2), units (1 = dpi, 2 = dots per cm), X density, Y density.
+        let at = head.windows(5).take(64).position(|w| w == b"JFIF\0")?;
+        let d = head.get(at + 5..at + 12)?;
+        let x = u16::from_be_bytes([d[3], d[4]]) as f32;
+        match d[2] {
+            1 => Some(x),
+            2 => Some(x * 2.54),
+            _ => None,
+        }
+    } else if head.starts_with(b"BM") && head.len() >= 46 {
+        let ppm = i32::from_le_bytes([head[38], head[39], head[40], head[41]]);
+        (ppm > 0).then_some(ppm as f32 * 0.0254)
+    } else {
+        None
+    };
+    dpi.filter(|d| d.is_finite() && *d >= 1.0).map(|d| d.round().clamp(1.0, 9600.0))
+}
+
+/// Whether a GIF has more than one frame (only the first is opened and saved).
+pub fn is_animated_gif(path: &Path) -> bool {
+    use image::AnimationDecoder;
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    let Ok(d) = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)) else { return false };
+    d.into_frames().take(2).count() > 1
 }
 
 /// Decode encoded picture data of any supported format (clipboard contents).
@@ -99,7 +210,13 @@ pub fn load(path: &Path) -> Result<Document> {
     let mut doc = if Format::from_path(path) == Some(Format::Project) {
         load_project(path)?
     } else {
-        Document::from_pixmap(decode(path)?)
+        let mut d = Document::from_pixmap(decode(path)?);
+        let mut head = vec![0u8; 64 * 1024];
+        if let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) {
+            head.truncate(n);
+            d.dpi = sniff_dpi(&head).unwrap_or(96.0);
+        }
+        d
     };
     doc.path = Some(path.to_path_buf());
     doc.file_size = std::fs::metadata(path).ok().map(|m| m.len());
@@ -135,8 +252,15 @@ fn write_atomically(path: &Path, write: impl FnOnce(&mut std::io::BufWriter<std:
     result
 }
 
-/// Save the document. Flat formats save the flattened image.
+/// Save the document with default options. Flat formats save the flattened image.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save(doc: &Document, path: &Path, format: Format) -> Result<()> {
+    save_with(doc, path, format, &SaveOptions::default())
+}
+
+/// Save the document. Flat formats save the flattened image; the resolution is stored where
+/// the format allows (PNG, JPEG, BMP).
+pub fn save_with(doc: &Document, path: &Path, format: Format, opts: &SaveOptions) -> Result<()> {
     if format == Format::Project {
         return save_project(doc, path);
     }
@@ -151,10 +275,19 @@ pub fn save(doc: &Document, path: &Path, format: Format) -> Result<()> {
                 // No alpha: composite onto white like Paint does.
                 let rgb = image::DynamicImage::ImageRgba8(flatten_onto(&rgba, Rgba::WHITE)).to_rgb8();
                 if format == Format::Jpeg {
-                    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, 92);
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, opts.jpeg_quality.clamp(1, 100));
+                    enc.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(doc.dpi.round().clamp(1.0, 65535.0) as u16));
                     rgb.write_with_encoder(enc)?;
                 } else {
-                    rgb.write_to(&mut w, image::ImageFormat::Bmp)?;
+                    let mut bmp = Vec::new();
+                    rgb.write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)?;
+                    // BITMAPINFOHEADER: horizontal and vertical pixels per metre at offsets 38 and 42.
+                    if bmp.len() >= 46 {
+                        let ppm = ((doc.dpi / 0.0254).round() as i32).to_le_bytes();
+                        bmp[38..42].copy_from_slice(&ppm);
+                        bmp[42..46].copy_from_slice(&ppm);
+                    }
+                    w.write_all(&bmp)?;
                 }
             }
             Format::Gif => rgba.write_to(&mut w, image::ImageFormat::Gif)?,
@@ -175,8 +308,14 @@ pub fn save(doc: &Document, path: &Path, format: Format) -> Result<()> {
                 r.write_to(&mut w, image::ImageFormat::Ico)?
             }
             Format::Png => {
-                let enc = image::codecs::png::PngEncoder::new(&mut w);
-                rgba.write_with_encoder(enc)?;
+                let mut enc = png::Encoder::new(&mut w, rgba.width(), rgba.height());
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                let ppu = (doc.dpi / 0.0254).round() as u32;
+                enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppu, yppu: ppu, unit: png::Unit::Meter }));
+                let mut writer = enc.write_header()?;
+                writer.write_image_data(rgba.as_raw())?;
+                writer.finish()?;
             }
             Format::Project => unreachable!(),
         }
@@ -475,6 +614,47 @@ mod tests {
         assert_eq!(raster::get_pixel(&e.layers[0].pixels, 3, 0), Some(Rgba::rgb(1, 2, 3)));
         assert!(e.monochrome);
         assert_eq!(e.next_layer_name(), "Layer 8");
+    }
+
+    #[test]
+    fn resolution_round_trips() {
+        let dir = tmpdir();
+        for (f, ext) in [(Format::Png, "png"), (Format::Jpeg, "jpg"), (Format::Bmp, "bmp")] {
+            let mut d = Document::new(8, 8);
+            d.dpi = 300.0;
+            let p = dir.join(format!("dpi.{ext}"));
+            save(&d, &p, f).unwrap();
+            assert_eq!(load(&p).unwrap().dpi, 300.0, "{ext}");
+        }
+        // No resolution stored: Paint's default.
+        let p = dir.join("plain.gif");
+        save(&Document::new(4, 4), &p, Format::Gif).unwrap();
+        assert_eq!(load(&p).unwrap().dpi, 96.0);
+    }
+
+    #[test]
+    fn jpeg_quality_is_used() {
+        let dir = tmpdir();
+        let mut d = Document::new(64, 64);
+        for (i, px) in d.layers[0].pixels_mut().pixels_mut().iter_mut().enumerate() {
+            *px = Rgba::rgb((i * 7) as u8, (i * 13) as u8, (i * 29) as u8).premul();
+        }
+        let size = |q: u8| {
+            let p = dir.join(format!("q{q}.jpg"));
+            save_with(&d, &p, Format::Jpeg, &SaveOptions { jpeg_quality: q }).unwrap();
+            std::fs::metadata(&p).unwrap().len()
+        };
+        assert!(size(30) < size(95));
+    }
+
+    #[test]
+    fn svg_opens_at_its_size() {
+        let p = tmpdir().join("d.svg");
+        std::fs::write(&p, r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="20" height="20" fill="#ff0000"/></svg>"##).unwrap();
+        let d = load(&p).unwrap();
+        assert_eq!((d.width, d.height), (40, 20));
+        assert_eq!(raster::get_pixel(&d.layers[0].pixels, 5, 5), Some(Rgba::rgb(255, 0, 0)));
+        assert_eq!(raster::get_pixel(&d.layers[0].pixels, 30, 5).unwrap().a, 0);
     }
 
     #[test]

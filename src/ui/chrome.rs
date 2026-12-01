@@ -85,6 +85,9 @@ fn file_menu(app: &mut PaintApp, ui: &mut Ui) {
     if item(ui, ic::FOLDER_OPEN, "Open", "Ctrl+O") {
         app.request(After::Open(None));
     }
+    if item(ui, ic::APP_WINDOW, "New window", "Ctrl+Shift+W") {
+        app.new_window();
+    }
     ui.menu_button(format!("{}  Import to canvas", ic::IMAGE_SQUARE), |ui| {
         if item(ui, ic::FILE_IMAGE, "From a file", "") {
             app.import_file();
@@ -118,7 +121,7 @@ fn file_menu(app: &mut PaintApp, ui: &mut Ui) {
             app.dialog = Some(Dialog::print(app));
         }
         if item(ui, ic::FILE_TEXT, "Page setup", "") {
-            app.dialog = Some(Dialog::print(app));
+            app.dialog = Some(Dialog::page_setup(app));
         }
     });
     ui.menu_button(format!("{}  Set as desktop background", ic::DESKTOP), |ui| {

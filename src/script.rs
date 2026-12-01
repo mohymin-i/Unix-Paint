@@ -302,6 +302,14 @@ impl PaintApp {
                     "about" => Some(Dialog::About),
                     "shortcuts" => Some(Dialog::Shortcuts),
                     "settings" => Some(Dialog::Settings),
+                    "pagesetup" => Some(Dialog::page_setup(self)),
+                    // `dialog save PATH`: the warning/quality step before writing PATH.
+                    "save" => {
+                        let p = std::path::PathBuf::from(args.get(1).copied().unwrap_or("out.jpg"));
+                        let f = crate::io::Format::from_path(&p).unwrap_or(crate::io::Format::Png);
+                        let notes = self.save_losses(f);
+                        Some(Dialog::save_options(self, crate::app::SaveJob::new(p, f, None), notes, f == crate::io::Format::Jpeg))
+                    }
                     "unsaved" => Some(Dialog::Unsaved { after: crate::app::After::New }),
                     _ => None,
                 }
