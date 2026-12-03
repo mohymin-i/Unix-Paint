@@ -216,7 +216,15 @@ mod tests {
         let project = r.project.clone();
         // Simulate a crash: the lock is released without cleaning up.
         drop(r);
-        let found = orphans_in(&dir);
+        // A process that another test is starting just now briefly holds a copy of the lock.
+        let mut found = orphans_in(&dir);
+        for _ in 0..100 {
+            if !found.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            found = orphans_in(&dir);
+        }
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].project, project);
         let back = crate::io::load_project(&found[0].project).unwrap();
