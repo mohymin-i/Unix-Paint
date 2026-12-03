@@ -1,6 +1,7 @@
-//! User-defined keyboard shortcuts. Every command can be given a key combination in
-//! File → Settings → Keyboard shortcuts. None has one to start with, and each can be switched
-//! off without losing its keys.
+//! Keyboard shortcuts. Every command can be given a key combination in File → Settings →
+//! Keyboard shortcuts, and each can be switched off without losing its keys. On Linux none has
+//! one to start with; on macOS the standard ⌘ keys (⌘Z, ⌘C, ⌘+, ...) are filled in the first time
+//! (see `add_mac_keys`).
 //!
 //! Some keys are not shortcuts and always work: typing and moving the caret in a text box,
 //! Esc (cancel, deselect, leave full screen, close a dialog), the arrow keys nudging a selection,
@@ -49,6 +50,7 @@ pub enum Action {
     Thumbnail,
     LayersPanel,
     FullScreen,
+    Minimize,
     ShortcutEditor,
     Select,
     FreeFormSelect,
@@ -112,6 +114,7 @@ pub const ACTIONS: &[(Action, &str, &str, &str)] = &[
     (Action::Thumbnail, "thumbnail", "Thumbnail", "View"),
     (Action::LayersPanel, "layers_panel", "Layers panel", "View"),
     (Action::FullScreen, "full_screen", "Full screen", "View"),
+    (Action::Minimize, "minimize", "Minimize window", "View"),
     (Action::ShortcutEditor, "shortcut_editor", "Keyboard shortcuts", "View"),
     (Action::Select, "tool_select", "Rectangular selection", "Tools"),
     (Action::FreeFormSelect, "tool_free_form_select", "Free-form selection", "Tools"),
@@ -252,13 +255,37 @@ pub struct Binding {
     pub enabled: bool,
 }
 
-/// All shortcuts, by action id. Empty by default: no command has keys until the user picks some.
+/// All shortcuts, by action id. Commands without keys are simply missing.
 pub type Keymap = BTreeMap<String, Binding>;
 
 /// The keys that run `a`, when it has some and is switched on.
 pub fn active(map: &Keymap, a: Action) -> Option<&Combo> {
     let b = map.get(a.id())?;
     if b.enabled { b.combo.as_ref() } else { None }
+}
+
+/// The command that a key press runs, if any.
+pub fn find(map: &Keymap, key: egui::Key, m: egui::Modifiers) -> Option<Action> {
+    let bound = |key, m| ACTIONS.iter().map(|x| x.0).find(|&a| active(map, a).is_some_and(|c| c.matches(key, m)));
+    bound(key, m).or_else(|| mac_twin(key, m).and_then(|(key, m)| bound(key, m)))
+}
+
+/// On a Mac some keys stand for each other, unless a command uses the pressed one itself: ⌘+ is
+/// typed as ⌘=, ⇧⌘= or on the keypad, and the delete key is Backspace (⌫) on every keyboard but
+/// also Delete (⌦) on full-size ones.
+fn mac_twin(key: egui::Key, m: egui::Modifiers) -> Option<(egui::Key, egui::Modifiers)> {
+    use egui::Key;
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let unshifted = egui::Modifiers { shift: false, ..m };
+    match key {
+        Key::Plus | Key::Equals if m.command => Some((Key::Plus, unshifted)),
+        Key::Minus if m.command => Some((Key::Minus, unshifted)),
+        Key::Backspace => Some((Key::Delete, m)),
+        Key::Delete => Some((Key::Backspace, m)),
+        _ => None,
+    }
 }
 
 /// The keys shown next to `a` in menus and tooltips ("" when it has none, or is off).
@@ -289,13 +316,74 @@ pub fn assign(map: &mut Keymap, a: Action, combo: Combo) -> Option<&'static str>
     taken_from
 }
 
-/// Classic Paint's shortcuts, offered as a one-click starting point in the editor (never applied
-/// on its own).
-pub fn paint_preset() -> Keymap {
+/// The usual shortcuts on this system, offered as a one-click starting point in the editor:
+/// classic Paint's on Linux, the Mac's on macOS.
+pub fn usual_keys() -> Keymap {
+    if cfg!(target_os = "macos") { mac_preset() } else { paint_preset() }
+}
+
+/// Fill in the standard Mac keys for every command the user hasn't given (or denied) keys yet,
+/// leaving alone keys already used for something else. Done once, so that shortcuts cleared or
+/// switched off later stay that way.
+pub fn add_mac_keys(map: &mut Keymap) {
+    for (id, b) in mac_preset() {
+        if !map.contains_key(&id) && !map.values().any(|x| x.combo == b.combo) {
+            map.insert(id, b);
+        }
+    }
+}
+
+/// What a Mac user expects: the system's own keys first (⌘W closes, ⇧⌘Z redoes, ⌘, opens
+/// Settings, ⌘+ and ⌘- zoom as in Preview), and Paint's where macOS has no convention. ⌘Q, ⌘H and
+/// ⌥⌘H belong to the app menu.
+fn mac_preset() -> Keymap {
     use egui::{Key, Modifiers as M};
     let cmd = M::COMMAND;
     let cmd_shift = M::COMMAND | M::SHIFT;
-    let list: &[(Action, Key, M)] = &[
+    let cmd_opt = M::COMMAND | M::ALT;
+    keymap_of(&[
+        (Action::New, Key::N, cmd),
+        (Action::NewWindow, Key::N, cmd_shift),
+        (Action::Open, Key::O, cmd),
+        (Action::Save, Key::S, cmd),
+        (Action::SaveAs, Key::S, cmd_shift),
+        (Action::Print, Key::P, cmd),
+        (Action::PageSetup, Key::P, cmd_shift),
+        (Action::Properties, Key::E, cmd),
+        (Action::Settings, Key::Comma, cmd),
+        (Action::Exit, Key::W, cmd),
+        (Action::Undo, Key::Z, cmd),
+        (Action::Redo, Key::Z, cmd_shift),
+        (Action::Cut, Key::X, cmd),
+        (Action::Copy, Key::C, cmd),
+        (Action::Paste, Key::V, cmd),
+        (Action::SelectAll, Key::A, cmd),
+        (Action::DeleteSelection, Key::Backspace, M::NONE),
+        (Action::Crop, Key::X, cmd_shift),
+        (Action::Resize, Key::I, cmd_opt),
+        (Action::InvertColors, Key::I, cmd_shift),
+        (Action::ZoomIn, Key::Plus, cmd),
+        (Action::ZoomOut, Key::Minus, cmd),
+        (Action::ActualSize, Key::Num0, cmd),
+        (Action::FitToWindow, Key::Num9, cmd),
+        (Action::Rulers, Key::R, cmd),
+        (Action::Gridlines, Key::G, cmd),
+        (Action::FullScreen, Key::F, cmd | M::CTRL),
+        (Action::Minimize, Key::M, cmd),
+        (Action::ShortcutEditor, Key::Slash, cmd),
+        (Action::SizeDown, Key::OpenBracket, M::NONE),
+        (Action::SizeUp, Key::CloseBracket, M::NONE),
+        (Action::Bold, Key::B, cmd),
+        (Action::Italic, Key::I, cmd),
+        (Action::Underline, Key::U, cmd),
+    ])
+}
+
+fn paint_preset() -> Keymap {
+    use egui::{Key, Modifiers as M};
+    let cmd = M::COMMAND;
+    let cmd_shift = M::COMMAND | M::SHIFT;
+    keymap_of(&[
         (Action::New, Key::N, cmd),
         (Action::Open, Key::O, cmd),
         (Action::Save, Key::S, cmd),
@@ -322,12 +410,11 @@ pub fn paint_preset() -> Keymap {
         (Action::Bold, Key::B, cmd),
         (Action::Italic, Key::I, cmd),
         (Action::Underline, Key::U, cmd),
-    ];
-    let mut map = Keymap::new();
-    for &(a, k, m) in list {
-        map.insert(a.id().to_string(), Binding { combo: Some(Combo::new(k, m)), enabled: true });
-    }
-    map
+    ])
+}
+
+fn keymap_of(list: &[(Action, egui::Key, egui::Modifiers)]) -> Keymap {
+    list.iter().map(|&(a, k, m)| (a.id().to_string(), Binding { combo: Some(Combo::new(k, m)), enabled: true })).collect()
 }
 
 #[cfg(test)]
@@ -377,10 +464,53 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let map = paint_preset();
-        let json = serde_json::to_string(&map).unwrap();
-        let back: Keymap = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, map);
-        assert!(active(&back, Action::Save).unwrap().matches(Key::S, Modifiers::COMMAND));
+        for map in [paint_preset(), mac_preset()] {
+            let json = serde_json::to_string(&map).unwrap();
+            let back: Keymap = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, map);
+            assert!(active(&back, Action::Save).unwrap().matches(Key::S, Modifiers::COMMAND));
+        }
+    }
+
+    #[test]
+    fn presets_use_each_combination_once() {
+        for map in [paint_preset(), mac_preset()] {
+            for (id, b) in &map {
+                assert!(!map.iter().any(|(other, x)| other != id && x.combo == b.combo), "{id} shares its keys");
+            }
+        }
+    }
+
+    #[test]
+    fn mac_keys_respect_what_the_user_chose() {
+        let mut map = Keymap::new();
+        // ⌘Z runs something else, and Copy is switched off with keys of its own.
+        assign(&mut map, Action::ClearImage, Combo::new(Key::Z, Modifiers::COMMAND));
+        assign(&mut map, Action::Copy, Combo::new(Key::K, Modifiers::COMMAND));
+        map.get_mut(Action::Copy.id()).unwrap().enabled = false;
+        add_mac_keys(&mut map);
+        assert_eq!(find(&map, Key::Z, Modifiers::COMMAND), Some(Action::ClearImage));
+        assert_eq!(active(&map, Action::Undo), None);
+        assert_eq!(active(&map, Action::Copy), None);
+        assert_eq!(find(&map, Key::X, Modifiers::COMMAND), Some(Action::Cut));
+        assert_eq!(find(&map, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT), Some(Action::Redo));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_key_twins() {
+        let mut map = mac_preset();
+        let (cmd, shift) = (Modifiers::COMMAND, Modifiers::SHIFT);
+        for (k, m) in [(Key::Plus, cmd), (Key::Plus, cmd | shift), (Key::Equals, cmd), (Key::Equals, cmd | shift)] {
+            assert_eq!(find(&map, k, m), Some(Action::ZoomIn));
+        }
+        assert_eq!(find(&map, Key::Minus, cmd | shift), Some(Action::ZoomOut));
+        assert_eq!(find(&map, Key::Equals, Modifiers::NONE), None);
+        assert_eq!(find(&map, Key::Backspace, Modifiers::NONE), Some(Action::DeleteSelection));
+        assert_eq!(find(&map, Key::Delete, Modifiers::NONE), Some(Action::DeleteSelection));
+        // A command that uses the key itself comes first.
+        assign(&mut map, Action::Resize, Combo::new(Key::Equals, cmd));
+        assert_eq!(find(&map, Key::Equals, cmd), Some(Action::Resize));
+        assert_eq!(find(&map, Key::Plus, cmd), Some(Action::ZoomIn));
     }
 }

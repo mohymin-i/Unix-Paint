@@ -68,7 +68,8 @@ fn parse_key(s: &str) -> Option<(Modifiers, Key)> {
     let mut key = None;
     for part in s.split('+') {
         match part.to_lowercase().as_str() {
-            "ctrl" | "cmd" => m = m | Modifiers::COMMAND,
+            // As egui-winit reports ⌘ on macOS, and Ctrl elsewhere.
+            "ctrl" | "cmd" => m = m | if cfg!(target_os = "macos") { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::COMMAND },
             // The physical Control key, which on macOS is not the command key.
             "control" => m = m | Modifiers::CTRL,
             "shift" => m = m | Modifiers::SHIFT,
@@ -327,9 +328,9 @@ impl PaintApp {
                     "print" => Some(Dialog::print(self)),
                     "about" => Some(Dialog::About),
                     "shortcuts" => Some(Dialog::shortcut_editor(true)),
-                    // `dialog paintkeys`: the editor with Paint's usual keys filled in.
-                    "paintkeys" => {
-                        self.settings.shortcuts = crate::keymap::paint_preset();
+                    // `dialog usualkeys`: the editor with this system's usual keys filled in.
+                    "usualkeys" => {
+                        self.settings.shortcuts = crate::keymap::usual_keys();
                         Some(Dialog::shortcut_editor(true))
                     }
                     "settings" => Some(Dialog::Settings),

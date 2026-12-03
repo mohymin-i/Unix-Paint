@@ -9,6 +9,8 @@
 //! application posts `NSApplicationWillFinishLaunchingNotification`. The callbacks only queue
 //! requests; `PaintApp` picks them up on its next frame.
 
+pub mod menu;
+
 use objc2::ffi::class_addMethod;
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{MainThreadMarker, sel};
@@ -67,6 +69,7 @@ extern "C-unwind" fn should_terminate(_this: &AnyObject, _sel: Sel, _app: &AnyOb
 /// Arrange for the delegate methods to be added as soon as the application starts launching.
 /// Call from `main`, before eframe starts the event loop.
 pub fn prepare() {
+    menu::prepare();
     let block = block2::RcBlock::new(|_: NonNull<NSNotification>| install_methods());
     // SAFETY: the block only touches AppKit on the main thread, where this notification is posted
     // (`queue: None` runs it synchronously on the posting thread).
@@ -82,10 +85,12 @@ pub fn prepare() {
     std::mem::forget(observer);
 }
 
-/// Give the callbacks a way to wake the UI. Also installs the methods if `prepare` didn't run.
+/// Give the callbacks a way to wake the UI, and set up the menu bar. Also installs the methods if
+/// `prepare` didn't run.
 pub fn attach(ctx: &egui::Context) {
     let _ = CTX.set(ctx.clone());
     install_methods();
+    menu::install();
 }
 
 fn install_methods() {

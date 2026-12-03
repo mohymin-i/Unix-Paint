@@ -5,6 +5,8 @@ use crate::color::Rgba;
 use crate::doc::{Document, Overlay};
 use crate::history::History;
 use crate::io::{self, Format};
+#[cfg(target_os = "macos")]
+use crate::keymap::Action;
 use crate::raster::{self, Rect};
 use crate::selection::Selection;
 use crate::settings::{Settings, ThemePref};
@@ -106,6 +108,8 @@ pub struct PaintApp {
     pub announcement: Option<(String, Instant)>,
     pub cursor_doc: Option<(i32, i32)>,
     pub fullscreen: bool,
+    /// Whether the window was full screen on the last frame.
+    was_fullscreen: bool,
     pub show_thumbnail: bool,
     pub palette: Palette,
     pub canvas: crate::ui::canvas::CanvasState,
@@ -164,7 +168,10 @@ impl PaintApp {
         script: Option<crate::script::Script>,
     ) -> Self {
         let ephemeral = script.is_some() || screenshot.is_some();
-        let settings = if ephemeral { Settings::default() } else { Settings::load() };
+        let mut settings = if ephemeral { Settings::default() } else { Settings::load() };
+        if !ephemeral {
+            settings.add_mac_keys();
+        }
         let text_engine = TextEngine::new();
         // Helvetica Neue ships with every macOS; the others are common on Linux desktops.
         let ui_font = ["Inter", "Segoe UI", "Noto Sans", "Cantarell", "Ubuntu", "Helvetica Neue"]
@@ -174,8 +181,8 @@ impl PaintApp {
             .iter()
             .find_map(|f| text_engine.family_bytes(f));
         theme::install_fonts(&cc.egui_ctx, ui_font, symbols);
-        // egui zooms the whole UI on Ctrl +/-/0 by default; keyboard shortcuts are the user's to
-        // choose, so none are built in.
+        // egui zooms the whole UI on Ctrl +/-/0 by default; those keys are for shortcuts (which
+        // zoom the picture, if set).
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let dark = match settings.theme {
             ThemePref::Dark => true,
@@ -211,6 +218,7 @@ impl PaintApp {
             announcement: None,
             cursor_doc: None,
             fullscreen: false,
+            was_fullscreen: false,
             show_thumbnail: false,
             palette,
             canvas: Default::default(),
@@ -676,6 +684,30 @@ impl PaintApp {
 
     // ------------------------------------------------------------------ edit commands
 
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo() || self.shape.is_some() || self.text.is_some() || self.selection.as_ref().is_some_and(|s| s.is_lifted())
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo() || self.text.as_ref().is_some_and(|t| t.can_redo_edit())
+    }
+
+    /// "Undo" and what `undo` would take back, if that has a name.
+    pub fn undo_title(&self) -> String {
+        let label = match &self.selection {
+            // Typing, or an object that isn't drawn yet.
+            _ if self.shape.is_some() || self.text.is_some() => None,
+            // Pasted, moved or changed, and not put down yet: not in the history either.
+            Some(s) if s.is_lifted() => Some(s.action),
+            _ => self.history.undo_label(),
+        };
+        label.map(|l| format!("Undo {l}")).unwrap_or_else(|| "Undo".into())
+    }
+
+    pub fn redo_title(&self) -> String {
+        self.history.redo_label().map(|l| format!("Redo {l}")).unwrap_or_else(|| "Redo".into())
+    }
+
     pub fn undo(&mut self) {
         if self.stroke.is_some() {
             return; // mid-stroke: the pending patch would no longer match the layer
@@ -720,6 +752,13 @@ impl PaintApp {
         if self.stroke.is_some() {
             return;
         }
+        // Inside a text box, redo first puts back typing that undo took away.
+        if let Some(t) = self.text.as_mut() {
+            if t.redo_edit() {
+                self.invalidate_text();
+                return;
+            }
+        }
         // A text box brought back by undo and left as it was: redo draws it again (dropping the
         // box) rather than committing it as a new step, which would clear the redo stack.
         if self.history.redo_tag::<TextRecord>().is_some()
@@ -729,6 +768,10 @@ impl PaintApp {
                 self.invalidate(Rect::new(t.x as i32, t.y as i32, t.w as i32 + 2, t.h as i32 + 2));
             }
             self.restored_text = None;
+        }
+        // Nothing to redo while writing: leave the text box open rather than drawing it.
+        if self.text.as_ref().is_some_and(|t| !t.text.trim().is_empty()) {
+            return;
         }
         self.commit_pending();
         let before = (self.doc.width, self.doc.height);
@@ -1528,6 +1571,29 @@ fn clipboard_keys_to_events(ctx: &egui::Context, raw: &mut egui::RawInput) {
     }
 }
 
+/// Hand Undo, Copy, Paste, ... chosen from the menu bar to the ordinary text field that has the
+/// keyboard, as the key presses or clipboard events it expects.
+#[cfg(target_os = "macos")]
+fn menu_to_text_field(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if !ctx.text_edit_focused() {
+        return;
+    }
+    use egui::{Event, Key, Modifiers};
+    let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+    let press = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    for a in crate::macos::menu::take_edit_commands() {
+        raw.events.push(match a {
+            Action::Cut => Event::Cut,
+            Action::Copy => Event::Copy,
+            Action::Paste => Event::Paste(io::clipboard_get_text().unwrap_or_default().replace("\r\n", "\n")),
+            Action::SelectAll => press(Key::A, cmd),
+            Action::Undo => press(Key::Z, cmd),
+            Action::Redo => press(Key::Z, cmd | Modifiers::SHIFT),
+            _ => continue,
+        });
+    }
+}
+
 impl PaintApp {
     fn logic_frame(&mut self, ctx: &egui::Context) {
         // Window close: ask to save first.
@@ -1542,6 +1608,13 @@ impl PaintApp {
         if let Some(t) = self.pending_theme.take() {
             self.set_theme(ctx, t);
         }
+        // Full screen can also be left without Paint's command (the green button on macOS, the
+        // window manager): bring the tools back then too.
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
+        if self.was_fullscreen && !fullscreen {
+            self.fullscreen = false;
+        }
+        self.was_fullscreen = fullscreen;
         // Follow the desktop's light/dark switch while "Use system setting" is selected.
         if self.settings.theme == ThemePref::System {
             if let Some(t) = ctx.system_theme() {
@@ -1572,6 +1645,8 @@ impl PaintApp {
             }
             crate::macos::set_unsaved(self.has_unsaved_work());
         }
+        #[cfg(target_os = "macos")]
+        self.run_menu_commands(ctx);
         if self.script.as_ref().is_some_and(|s| s.finished) {
             self.allow_close = true;
         }
@@ -1646,6 +1721,11 @@ impl PaintApp {
             crate::ui::chrome::thumbnail_window(self, &ctx);
         }
 
+        #[cfg(target_os = "macos")]
+        if !self.ephemeral {
+            crate::macos::menu::sync(self.menu_state(&ctx));
+        }
+
         if let Some((path, frames)) = self.screenshot.as_mut() {
             *frames = frames.saturating_sub(1);
             if *frames == 1 {
@@ -1664,6 +1744,70 @@ impl PaintApp {
                 self.allow_close = true;
             }
             ctx.request_repaint();
+        }
+    }
+
+    /// Run what was chosen from the menu bar (see src/macos/menu.rs).
+    #[cfg(target_os = "macos")]
+    fn run_menu_commands(&mut self, ctx: &egui::Context) {
+        use crate::macos::menu::{self, Choice, Command};
+        let commands = menu::take_commands();
+        if commands.is_empty() {
+            return;
+        }
+        for c in commands {
+            if matches!(c, Command::Run(Action::Minimize)) {
+                crate::ui::shortcuts::run(self, ctx, Action::Minimize);
+                continue;
+            }
+            if self.dialog.is_some() || self.allow_close {
+                continue;
+            }
+            // The menu bar also works while the window is minimised: bring it back to show what
+            // the command does.
+            if ctx.input(|i| i.viewport().minimized) == Some(true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            match c {
+                Command::Run(a) => crate::ui::shortcuts::run(self, ctx, a),
+                Command::Choose(Choice::SaveAs(f)) => {
+                    self.save_as(Some(f));
+                }
+                Command::Choose(Choice::Theme(pref)) => self.set_theme(ctx, pref),
+                Command::OpenRecent(p) => self.request(After::Open(Some(p))),
+            }
+        }
+        // `ui_frame` does this too, but doesn't run while other windows cover this one.
+        menu::sync(self.menu_state(ctx));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn menu_state(&self, ctx: &egui::Context) -> crate::macos::menu::MenuState {
+        let s = &self.settings;
+        let text_selected = self.text.as_ref().is_some_and(|t| t.selected_text().is_some());
+        let switches = [
+            (Action::Rulers, s.show_rulers),
+            (Action::Gridlines, s.show_grid),
+            (Action::StatusBar, s.show_status_bar),
+            (Action::Thumbnail, self.show_thumbnail),
+            (Action::LayersPanel, s.show_layers),
+            (Action::FullScreen, ctx.input(|i| i.viewport().fullscreen).unwrap_or(self.fullscreen)),
+        ];
+        crate::macos::menu::MenuState {
+            dialog: self.dialog.is_some(),
+            text_field: ctx.text_edit_focused(),
+            recording: matches!(&self.dialog, Some(Dialog::ShortcutEditor(ed)) if ed.recording.is_some()),
+            has_selection: self.selection.is_some(),
+            can_copy: self.selection.is_some() || text_selected,
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+            undo: self.undo_title(),
+            redo: self.redo_title(),
+            checked: switches.into_iter().filter(|x| x.1).map(|x| x.0).collect(),
+            theme: s.theme,
+            keys: s.shortcuts.clone(),
+            recent: s.recent.clone(),
         }
     }
 
@@ -1709,6 +1853,8 @@ impl eframe::App for PaintApp {
         self.guarded(|app| {
             app.drive_script(ctx, raw);
             clipboard_keys_to_events(ctx, raw);
+            #[cfg(target_os = "macos")]
+            menu_to_text_field(ctx, raw);
         });
     }
 }

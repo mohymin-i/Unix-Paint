@@ -14,9 +14,9 @@ pub const GESTURES: &[(&str, &str)] = &[
     ("Shift while drawing", "Constrain lines to 45°, shapes to squares and circles"),
     ("Shift while resizing", "Keep a selection's proportions"),
     ("Right mouse button", "Draw with color 2; with the eraser, replace color 1 by color 2"),
-    ("Ctrl+drag a selection", "Stamp a copy"),
+    (if cfg!(target_os = "macos") { "⌘+drag a selection" } else { "Ctrl+drag a selection" }, "Stamp a copy"),
     ("Shift+drag a selection", "Leave a trail of copies"),
-    ("Ctrl+wheel / pinch", "Zoom at the pointer"),
+    (if cfg!(target_os = "macos") { "⌘+scroll / pinch" } else { "Ctrl+wheel / pinch" }, "Zoom at the pointer"),
     ("Space+drag / middle drag", "Pan"),
 ];
 
@@ -30,14 +30,12 @@ fn take_actions(app: &PaintApp, ctx: &egui::Context) -> Vec<Action> {
     if map.is_empty() {
         return Vec::new();
     }
-    let bound: Vec<(Action, &keymap::Combo)> =
-        keymap::ACTIONS.iter().filter_map(|&(a, ..)| keymap::active(map, a).map(|c| (a, c))).collect();
     let mut out = Vec::new();
     ctx.input_mut(|i| {
         i.events.retain(|e| {
             let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = e else { return true };
-            match bound.iter().find(|(_, c)| c.matches(*key, *modifiers)) {
-                Some(&(a, _)) => {
+            match keymap::find(map, *key, *modifiers) {
+                Some(a) => {
                     if !*repeat || a.repeats() {
                         out.push(a);
                     }
@@ -95,9 +93,11 @@ pub fn run(app: &mut PaintApp, ctx: &egui::Context, a: Action) {
         Action::Thumbnail => app.show_thumbnail = !app.show_thumbnail,
         Action::LayersPanel => app.settings.show_layers = !app.settings.show_layers,
         Action::FullScreen => {
-            app.fullscreen = !app.fullscreen;
+            // Ask the window: on macOS its green button also enters and leaves full screen.
+            app.fullscreen = !ctx.input(|i| i.viewport().fullscreen).unwrap_or(app.fullscreen);
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(app.fullscreen));
         }
+        Action::Minimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
         Action::ShortcutEditor => app.dialog = Some(Dialog::shortcut_editor(false)),
         Action::Select => {
             app.settings.free_form_select = false;
@@ -196,53 +196,57 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
     }
 }
 
-/// Feed typing to the text box. Text and editing keys are consumed; keys with Ctrl/⌘ and
-/// function keys are left for the user's shortcuts (save, bold, undo, ...).
+/// Feed typing to the text box. Text and editing keys are consumed; other keys with Ctrl/⌘ and
+/// function keys are left for the shortcuts (save, bold, undo, ...).
 fn text_keys(app: &mut PaintApp, ctx: &egui::Context) {
     let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
-    let mut consumed = false;
-    for e in events {
+    // Which events edited the text; those never also run a shortcut.
+    let mut used = vec![false; events.len()];
+    for (e, consumed) in events.into_iter().zip(&mut used) {
         let Some(t) = app.text.as_mut() else { break };
         match e {
             // Composed input (dead keys, CJK input methods) arrives as an IME commit.
             egui::Event::Text(s) => {
                 t.insert(&s);
-                consumed = true;
+                *consumed = true;
             }
             egui::Event::Ime(egui::ImeEvent::Commit(s)) => {
                 t.preedit.clear();
                 t.insert(&s);
-                consumed = true;
+                *consumed = true;
             }
             egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
                 t.preedit = text;
-                consumed = true;
+                *consumed = true;
             }
             egui::Event::Copy => {
                 app.copy();
-                consumed = true;
+                *consumed = true;
             }
             egui::Event::Cut => {
                 if let Some(s) = t.selected_text() {
                     let _ = crate::io::clipboard_set_text(s);
                     t.backspace();
                 }
-                consumed = true;
+                *consumed = true;
             }
             egui::Event::Paste(s) => {
                 t.insert(&s);
-                consumed = true;
+                *consumed = true;
             }
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 let ext = modifiers.shift;
-                // ⌘← / ⌘→ jump to the start / end of the line on macOS.
+                // ⌘ with the arrows jumps to the ends of the line or the text on macOS.
                 let mac_cmd = cfg!(target_os = "macos") && modifiers.mac_cmd;
                 // Word-wise moves and deletes: ⌥ on macOS, Ctrl elsewhere.
                 let word = if cfg!(target_os = "macos") { modifiers.alt } else { modifiers.ctrl };
-                consumed = true;
+                *consumed = true;
                 match key {
                     Key::ArrowLeft if mac_cmd => t.home(ext),
                     Key::ArrowRight if mac_cmd => t.end(ext),
+                    Key::ArrowUp if mac_cmd => t.text_start(ext),
+                    Key::ArrowDown if mac_cmd => t.text_end(ext),
+                    Key::Backspace if mac_cmd => t.delete_line_back(),
                     Key::ArrowLeft if word => t.word_left(ext),
                     Key::ArrowRight if word => t.word_right(ext),
                     Key::Backspace if word => t.delete_word_back(),
@@ -259,19 +263,20 @@ fn text_keys(app: &mut PaintApp, ctx: &egui::Context) {
                     Key::Escape => {
                         app.commit_text();
                     }
-                    _ => consumed = false,
+                    _ => *consumed = false,
                 }
             }
             _ => {}
         }
     }
-    if consumed {
+    if used.contains(&true) {
         app.invalidate_text();
     }
     // While typing, plain keys (tool letters, Delete, arrows, Esc) must not reach the global
     // handler; clipboard events were handled above.
     ctx.input_mut(|i| {
-        i.events.retain(|e| match e {
+        let mut used = used.into_iter();
+        i.events.retain(|e| !used.next().unwrap_or(false) && match e {
             egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) | egui::Event::PasteImage(_) => false,
             // Command chords and function keys still reach the shortcuts.
             egui::Event::Key { key, modifiers, .. } => modifiers.command || is_function_key(*key),

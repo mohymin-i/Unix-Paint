@@ -68,6 +68,8 @@ pub struct TextBox {
     buffer: Option<Buffer>,
     /// (text, caret) before each edit, for Ctrl+Z inside the box. Typing a word is one step.
     edits: Vec<(String, usize)>,
+    /// (text, caret) that undo took away, for redo inside the box.
+    undone: Vec<(String, usize)>,
     /// The last edit was typing a character, so the next one joins its undo step.
     typing: bool,
     /// The last rendering, with what it was made from.
@@ -91,6 +93,7 @@ impl TextBox {
             preedit: String::new(),
             buffer: None,
             edits: Vec::new(),
+            undone: Vec::new(),
             typing: false,
             rendered: None,
         }
@@ -118,12 +121,29 @@ impl TextBox {
                 self.edits.remove(0);
             }
         }
+        self.undone.clear();
         self.typing = typing;
     }
 
     /// Undo the last edit made in this box. False when there is none left.
     pub fn undo_edit(&mut self) -> bool {
-        let Some((text, caret)) = self.edits.pop() else { return false };
+        let Some(state) = self.edits.pop() else { return false };
+        self.undone.push((self.text.clone(), self.caret));
+        self.restore(state)
+    }
+
+    /// Put back the last edit that `undo_edit` took away. False when there is none.
+    pub fn redo_edit(&mut self) -> bool {
+        let Some(state) = self.undone.pop() else { return false };
+        self.edits.push((self.text.clone(), self.caret));
+        self.restore(state)
+    }
+
+    pub fn can_redo_edit(&self) -> bool {
+        !self.undone.is_empty()
+    }
+
+    fn restore(&mut self, (text, caret): (String, usize)) -> bool {
         self.text = text;
         self.caret = caret.min(self.text.len());
         self.anchor = None;
@@ -325,6 +345,18 @@ impl TextBox {
         self.backspace();
     }
 
+    /// Delete back to the start of the line (⌘⌫ on macOS), or the selection.
+    pub fn delete_line_back(&mut self) {
+        if self.selected_text().is_none() {
+            let p = self.text[..self.caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            if p == self.caret {
+                return;
+            }
+            self.anchor = Some(p);
+        }
+        self.backspace();
+    }
+
     /// Select the word at a point (double-click).
     pub fn select_word_at(&mut self, x: f32, y: f32) {
         let p = self.hit(x, y);
@@ -366,6 +398,15 @@ impl TextBox {
     pub fn end(&mut self, extend: bool) {
         let p = self.text[self.caret..].find('\n').map(|i| self.caret + i).unwrap_or(self.text.len());
         self.set_caret(p, extend);
+    }
+
+    /// Move to the very start or end of the text (⌘↑ / ⌘↓ on macOS).
+    pub fn text_start(&mut self, extend: bool) {
+        self.set_caret(0, extend);
+    }
+
+    pub fn text_end(&mut self, extend: bool) {
+        self.set_caret(self.text.len(), extend);
     }
 
     pub fn vertical(&mut self, dir: i32, extend: bool) {
@@ -513,6 +554,39 @@ mod tests {
         assert!(t.undo_edit()); // "hello"
         assert_eq!(t.text, "");
         assert!(!t.undo_edit());
+    }
+
+    #[test]
+    fn redo_inside_the_box() {
+        let mut t = TextBox::new(0.0, 0.0, 100.0, 20.0);
+        t.insert("one");
+        t.insert(" two");
+        assert!(!t.redo_edit());
+        assert!(t.undo_edit() && t.undo_edit());
+        assert!(t.redo_edit());
+        assert_eq!((t.text.as_str(), t.caret), ("one", 3));
+        assert!(t.redo_edit());
+        assert_eq!(t.text, "one two");
+        assert!(t.undo_edit());
+        assert_eq!(t.text, "one");
+        // A new edit drops what could have been redone.
+        t.insert("!");
+        assert!(!t.redo_edit());
+        assert_eq!(t.text, "one!");
+    }
+
+    #[test]
+    fn line_and_text_ends() {
+        let mut t = TextBox::new(0.0, 0.0, 100.0, 20.0);
+        t.insert("first\nsecond");
+        t.delete_line_back();
+        assert_eq!(t.text, "first\n");
+        t.delete_line_back();
+        assert_eq!(t.text, "first\n");
+        t.text_start(false);
+        assert_eq!(t.caret, 0);
+        t.text_end(true);
+        assert_eq!(t.selected_text().as_deref(), Some("first\n"));
     }
 
     #[test]

@@ -82,11 +82,8 @@ fn quick_buttons(app: &mut PaintApp, ui: &mut Ui) {
                         continue;
                     }
                     let (enabled, label) = match a {
-                        Action::Undo => (
-                            app.history.can_undo() || app.shape.is_some() || app.text.is_some(),
-                            app.history.undo_label().map(|l| format!("Undo {l}")).unwrap_or_else(|| "Undo".into()),
-                        ),
-                        Action::Redo => (app.history.can_redo(), app.history.redo_label().map(|l| format!("Redo {l}")).unwrap_or_else(|| "Redo".into())),
+                        Action::Undo => (app.can_undo(), app.undo_title()),
+                        Action::Redo => (app.can_redo(), app.redo_title()),
                         Action::Cut | Action::Copy => (app.selection.is_some() || app.text.as_ref().is_some_and(|t| t.selected_text().is_some()), a.label().to_string()),
                         _ => (true, a.label().to_string()),
                     };
@@ -197,8 +194,7 @@ fn file_menu(app: &mut PaintApp, ui: &mut Ui) {
 }
 
 fn edit_menu(app: &mut PaintApp, ui: &mut Ui) {
-    let undo = app.history.undo_label().map(|l| format!("Undo {l}")).unwrap_or_else(|| "Undo".into());
-    let redo = app.history.redo_label().map(|l| format!("Redo {l}")).unwrap_or_else(|| "Redo".into());
+    let (undo, redo) = (app.undo_title(), app.redo_title());
     if item(ui, ic::ARROW_U_UP_LEFT, &undo, &keys(app, Action::Undo)) {
         app.undo();
     }

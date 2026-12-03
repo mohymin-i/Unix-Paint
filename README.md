@@ -19,7 +19,7 @@ bitmaps are not used.
 | **Brushes** | Brush, calligraphy brush (45°), calligraphy pen (135°), airbrush (keeps spraying while held), oil, crayon, marker, natural pencil, watercolour. Each has its own size and opacity |
 | **Shapes** | All 23 Paint shapes: line, curve (drag, then two bends), oval, rectangle, rounded rectangle, polygon, triangle, right triangle, diamond, pentagon, hexagon, four arrows, 4/5/6-point stars, three callouts, heart, lightning. Shapes stay editable (move, resize, change colours/size/outline/fill) until you click elsewhere. Outline and fill can be none, solid, crayon, marker, oil, natural pencil or watercolour. Shift draws squares/circles and 45° lines |
 | **Colours** | Colour 1 / colour 2 with an active slot, the 20-colour Paint palette, 10 custom colours, an Edit colours dialog (HSV square, hue bar, RGB, hex). The right mouse button draws with colour 2 |
-| **Text** | Any installed font family, point size, bold/italic/underline/strikethrough, left/centre/right alignment, optional filled background. The text box wraps, grows to fit, and can be moved and resized. Undo inside the box takes back a word at a time; undoing "Draw text" after clicking away brings the text back for editing. Double-click selects a word; Ctrl+arrows (⌥ on macOS) move by word. Dead keys, compose and CJK input methods work through the system input method |
+| **Text** | Any installed font family, point size, bold/italic/underline/strikethrough, left/centre/right alignment, optional filled background. The text box wraps, grows to fit, and can be moved and resized. Undo inside the box takes back a word at a time and redo puts it back; undoing "Draw text" after clicking away brings the text back for editing. Double-click selects a word; Ctrl+arrows (⌥ on macOS) move by word; on macOS ⌘+arrows jump to the ends of the line or text and ⌘⌫ deletes to the start of the line. Dead keys, compose and CJK input methods work through the system input method |
 | **Layers** | Add, duplicate, delete, merge down, reorder, rename, show/hide, background colour and visibility, flatten |
 | **View** | Zoom 1–3200% (Ctrl+wheel zooms at the pointer), fit to window, rulers, gridlines (pixel grid at ≥400%), status bar, thumbnail window, full screen, light/dark/system theme |
 | **Canvas** | Drag the canvas edges to resize. Pan with Space+drag or the middle mouse button |
@@ -38,11 +38,26 @@ edges and smooth resizing if you prefer them; the Resize dialog also has its own
 
 ### Keyboard shortcuts
 
-There are none until you choose them. **File → Settings → Keyboard shortcuts…** lists every
-command: click *Set* and press the keys, untick a shortcut to switch it off, or click *Use Paint's
-usual keys* to fill in classic Paint's set and adjust from there. A few keys always work and aren't
-shortcuts: typing and caret keys in a text box, Esc (cancel, deselect, leave full screen), the arrow
-keys to nudge a selection, and copy/paste inside text fields.
+**File → Settings → Keyboard shortcuts…** lists every command: click *Set* (or *Change*) and press
+the keys, or untick a shortcut to switch it off. A few keys always work and aren't shortcuts: typing
+and caret keys in a text box, Esc (cancel, deselect, leave full screen), the arrow keys to nudge a
+selection, and copy/paste inside text fields.
+
+**On Linux** there are none until you choose them; *Use Paint's usual keys* fills in classic Paint's
+set to adjust from.
+
+**On macOS** the standard keys are set the first time Paint runs. They never replace keys you chose
+yourself, and what you clear or switch off stays that way (*Use the standard Mac keys* brings them
+back). The File, Edit and View menus in the menu bar show the keys as you have set them.
+
+| | |
+|---|---|
+| File | ⌘N new, ⇧⌘N new window, ⌘O open, ⌘S save, ⇧⌘S save as, ⌘P print, ⇧⌘P page setup, ⌘E image properties, ⌘, settings, ⌘W close |
+| Edit | ⌘Z undo, ⇧⌘Z redo, ⌘X cut, ⌘C copy, ⌘V paste, ⌘A select all, ⌫ or ⌦ delete selection |
+| Image | ⇧⌘X crop, ⌥⌘I resize and skew, ⇧⌘I invert colours |
+| View | ⌘+ (or ⌘=) zoom in, ⌘- zoom out, ⌘0 actual size, ⌘9 fit to window, ⌘R rulers, ⌘G gridlines, ⌃⌘F full screen, ⌘M minimise, ⌘/ keyboard shortcuts |
+| Tools | [ and ] brush size, ⌘B / ⌘I / ⌘U bold, italic, underline |
+| App menu | ⌘Q quit, ⌘H hide, ⌥⌘H hide others |
 
 ### Not included
 
@@ -84,10 +99,10 @@ cargo build --release
   remove). It deletes the app, its settings and crash-recovery copies
   (`~/Library/Application Support/unix-paint`) and the files macOS keeps for it, and asks first.
   (`packaging/macos-bundle.sh` alone just builds the app.) The app opens pictures from Finder
-  (Open With, double-click, dropping on the Dock icon) and owns `.paint` projects. Keyboard
-  shortcuts you set up use ⌘ where Linux uses Ctrl (F11 is taken by macOS, so pick another key
-  for full screen). ⌘Q in the app menu asks to save unsaved changes first. Pinch on a trackpad to
-  zoom. HEIC and AVIF open through ImageIO. Printing goes through the CUPS `lp` that macOS
+  (Open With, double-click, dropping on the Dock icon) and owns `.paint` projects. The menu bar
+  has File, Edit, View and Window menus as well as the ones in the window, and the usual ⌘
+  shortcuts work (see [Keyboard shortcuts](#keyboard-shortcuts)), also in the Open and Save
+  dialogs. ⌘Q asks to save unsaved changes first. Pinch on a trackpad to zoom. HEIC and AVIF open through ImageIO. Printing goes through the CUPS `lp` that macOS
   includes.
 
 If there's no system C compiler (as on the machine this was developed on), you can use
@@ -121,10 +136,11 @@ src/
   text.rs         text box editing and rendering
   raster.rs       flood fill, flip/rotate/resize/skew, invert, conversions
   io.rs           image formats, .paint projects, clipboard
-  keymap.rs       user-defined keyboard shortcuts
+  keymap.rs       keyboard shortcuts and the standard Mac keys
   recovery.rs     autosave and crash recovery
   platform.rs     printing (CUPS), desktop wallpaper, system image decoders, new windows
   macos.rs        Finder open, Quit, desktop picture, pasteboard, ImageIO (macOS only)
+  macos/menu.rs   the menu bar (macOS only)
   settings.rs     persisted preferences (~/.config/unix-paint/ on Linux,
                   ~/Library/Application Support/unix-paint/ on macOS)
   script.rs       scripted UI driver for tests

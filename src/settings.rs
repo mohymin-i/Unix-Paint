@@ -99,8 +99,10 @@ pub struct Settings {
     pub last_tool: Option<String>,
     /// Page setup, used when printing.
     pub page: PageSetup,
-    /// Keyboard shortcuts chosen by the user (none by default; see `keymap`).
+    /// Keyboard shortcuts (see `keymap`).
     pub shortcuts: crate::keymap::Keymap,
+    /// The standard Mac keys have been filled in once (macOS only; see `add_mac_keys`).
+    pub mac_keys_added: bool,
     /// Commands shown in the quick-access toolbar next to the menus (action ids).
     pub quick_access: Vec<String>,
     /// The settings as this window last read or wrote them, so saving only overwrites what this
@@ -193,6 +195,7 @@ impl Default for Settings {
             last_tool: None,
             page: PageSetup::default(),
             shortcuts: crate::keymap::Keymap::new(),
+            mac_keys_added: false,
             quick_access: vec!["save".into(), "undo".into(), "redo".into()],
             base: None,
         }
@@ -215,6 +218,16 @@ impl Settings {
         s.sanitize();
         s.base = serde_json::to_value(&s).ok();
         s
+    }
+
+    /// On macOS, fill in the standard ⌘ shortcuts the first time Paint runs. Saved straight away,
+    /// so that clearing them in one window isn't undone by another that filled them in too.
+    pub fn add_mac_keys(&mut self) {
+        if cfg!(target_os = "macos") && !self.mac_keys_added {
+            crate::keymap::add_mac_keys(&mut self.shortcuts);
+            self.mac_keys_added = true;
+            self.save();
+        }
     }
 
     /// Read settings JSON, keeping every field that parses: one bad or outdated value only

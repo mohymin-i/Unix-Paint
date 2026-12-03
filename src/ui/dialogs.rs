@@ -851,7 +851,12 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                         };
                         ui.label(egui::RichText::new(summary).color(pal.text_dim));
                     });
-                    ui.label(egui::RichText::new("Choose your own keys for any command. There are none until you set them.").small().color(pal.text_dim));
+                    let hint = if cfg!(target_os = "macos") {
+                        "The standard Mac keys are set to start with. Change them, switch them off, or choose keys for any other command."
+                    } else {
+                        "Choose your own keys for any command. There are none until you set them."
+                    };
+                    ui.label(egui::RichText::new(hint).small().color(pal.text_dim));
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("Appearance").strong());
                     ui.horizontal(|ui| {
@@ -907,11 +912,11 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
     }
 }
 
-/// File → Settings → Keyboard shortcuts: every command, its keys (none to start with), and a
-/// switch for each.
+/// File → Settings → Keyboard shortcuts: every command, its keys (if any), and a switch for each.
 fn shortcut_editor(ui: &mut Ui, app: &mut PaintApp, ed: &mut ShortcutEditor, keep: &mut bool) {
     use crate::keymap::{self, ACTIONS, Combo};
     let pal = app.palette;
+    let mac = cfg!(target_os = "macos");
     title(ui, "Keyboard shortcuts");
     // While waiting for keys, the next key press (with its modifiers) is the shortcut; Esc cancels.
     if let Some(a) = ed.recording {
@@ -943,9 +948,13 @@ fn shortcut_editor(ui: &mut Ui, app: &mut PaintApp, ed: &mut ShortcutEditor, kee
         ui.ctx().request_repaint();
     }
     ui.label(
-        egui::RichText::new("No command has keys until you give it some. Click Set, then press the keys. Untick a shortcut to switch it off without forgetting its keys.")
-            .small()
-            .color(pal.text_dim),
+        egui::RichText::new(format!(
+            "{}Click {}, then press the keys. Untick a shortcut to switch it off without forgetting its keys.",
+            if mac { "" } else { "No command has keys until you give it some. " },
+            if mac { "Set or Change" } else { "Set" },
+        ))
+        .small()
+        .color(pal.text_dim),
     );
     ui.add_space(6.0);
     ui.add(egui::TextEdit::singleline(&mut ed.filter).hint_text(format!("{}  Search commands", ic::MAGNIFYING_GLASS)).desired_width(f32::INFINITY));
@@ -1036,18 +1045,22 @@ fn shortcut_editor(ui: &mut Ui, app: &mut PaintApp, ed: &mut ShortcutEditor, kee
             ed.note = Some("All shortcuts cleared.".into());
         }
         if ui
-            .add(egui::Button::new("Use Paint's usual keys").min_size(vec2(90.0, 30.0)))
-            .on_hover_text("Fill in classic Paint's shortcuts (Ctrl+S, Ctrl+Z, …). You can change or switch off any of them.")
+            .add(egui::Button::new(if mac { "Use the standard Mac keys" } else { "Use Paint's usual keys" }).min_size(vec2(90.0, 30.0)))
+            .on_hover_text(if mac {
+                "Fill in the usual Mac shortcuts (⌘S, ⌘Z, …) again. You can change or switch off any of them."
+            } else {
+                "Fill in classic Paint's shortcuts (Ctrl+S, Ctrl+Z, …). You can change or switch off any of them."
+            })
             .clicked()
         {
-            for (id, b) in keymap::paint_preset() {
+            for (id, b) in keymap::usual_keys() {
                 if let Some(c) = b.combo {
                     if let Some(&(a, ..)) = ACTIONS.iter().find(|x| x.1 == id) {
                         keymap::assign(&mut app.settings.shortcuts, a, c);
                     }
                 }
             }
-            ed.note = Some("Paint's usual shortcuts are filled in.".into());
+            ed.note = Some("The usual shortcuts are filled in.".into());
         }
     });
     if !*keep {

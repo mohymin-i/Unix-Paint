@@ -20,9 +20,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tiny-skia = "0.12.0"
 
-# Finder "Open With", the Quit menu, the desktop picture and the pasteboard (see src/macos.rs). Already used by eframe/rfd.
+# Finder "Open With", the menu bar, the Quit command, the desktop picture and the pasteboard (see src/macos.rs). Already used by eframe/rfd.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSURL", "NSValue", "block2"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSCell", "NSImage", "NSPasteboard", "NSResponder", "NSScreen", "NSWorkspace", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL", "NSUserDefaults", "NSValue", "block2"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSCell", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSPasteboard", "NSResponder", "NSScreen", "NSWindow", "NSWorkspace", "objc2-core-foundation"] }
