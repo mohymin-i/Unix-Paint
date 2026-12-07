@@ -10,8 +10,8 @@ use crate::keymap::Action;
 use crate::raster::{self, Rect};
 use crate::selection::Selection;
 use crate::settings::{Settings, ThemePref};
-use crate::shape_edit::{PendingShape, ShapeParams};
-use crate::text::{TextBox, TextEngine, TextRecord};
+use crate::shape_edit::{PendingShape, ShapeKey, ShapeParams};
+use crate::text::{RenderKey, TextBox, TextEngine, TextRecord};
 use crate::ui::dialogs::Dialog;
 use crate::ui::theme::{self, Palette};
 use egui::{ColorImage, TextureHandle, TextureOptions};
@@ -80,6 +80,16 @@ struct Tile {
     tex: TextureHandle,
 }
 
+/// What the objects floating above the active layer look like, to redraw them only when that
+/// changes. (Strokes report the pixels they touch themselves.)
+#[derive(Default, PartialEq)]
+struct OverlayState {
+    shape: Option<ShapeKey>,
+    /// Its version and place, and the colour made transparent.
+    selection: Option<(u64, Rect, Option<Rgba>)>,
+    text: Option<(i32, i32, RenderKey)>,
+}
+
 pub struct ActiveStroke {
     pub stroke: Stroke,
     pub last_tick: Instant,
@@ -110,6 +120,12 @@ pub struct PaintApp {
     pub fullscreen: bool,
     /// Whether the window was full screen on the last frame.
     was_fullscreen: bool,
+    /// Whether an ordinary text field had the keyboard on the last frame. (egui takes it away
+    /// when Esc is pressed, before the app sees the key.)
+    pub field_had_keyboard: bool,
+    /// How often the system's Save dialog would have opened (tests don't show it).
+    #[cfg(test)]
+    save_dialogs: u32,
     pub show_thumbnail: bool,
     pub palette: Palette,
     pub canvas: crate::ui::canvas::CanvasState,
@@ -121,7 +137,10 @@ pub struct PaintApp {
     last_title: String,
     dirty: Rect,
     full_dirty: bool,
+    /// Where the shape, text box or selection above the active layer was drawn last, and what
+    /// its looks depended on.
     prev_overlay: Rect,
+    overlay_state: OverlayState,
     pub thumb_tex: Option<TextureHandle>,
     thumb_gen: u64,
     pub checker: Option<TextureHandle>,
@@ -169,7 +188,10 @@ impl PaintApp {
     ) -> Self {
         let ephemeral = script.is_some() || screenshot.is_some();
         let mut settings = if ephemeral { Settings::default() } else { Settings::load() };
-        if !ephemeral {
+        if ephemeral {
+            // A script pressing Esc mustn't get stuck behind the system's Save dialog.
+            settings.esc_saves = false;
+        } else {
             settings.add_mac_keys();
         }
         let text_engine = TextEngine::new();
@@ -219,6 +241,9 @@ impl PaintApp {
             cursor_doc: None,
             fullscreen: false,
             was_fullscreen: false,
+            field_had_keyboard: false,
+            #[cfg(test)]
+            save_dialogs: 0,
             show_thumbnail: false,
             palette,
             canvas: Default::default(),
@@ -229,6 +254,7 @@ impl PaintApp {
             dirty: Rect::new(0, 0, 0, 0),
             full_dirty: true,
             prev_overlay: Rect::new(0, 0, 0, 0),
+            overlay_state: OverlayState::default(),
             thumb_tex: None,
             thumb_gen: u64::MAX,
             checker: None,
@@ -384,7 +410,7 @@ impl PaintApp {
             let p = t.render(&mut self.text_engine, &style, color, bg, self.doc.dpi, self.settings.smooth_edges).clone();
             let (x, y) = (t.x.round() as i32, t.y.round() as i32);
             let drawn = Rect::new(x, y, p.width() as i32, p.height() as i32).union(&r);
-            if self.history.edit_rect(&mut self.doc, "Draw text", drawn, |layer| raster::draw_over(layer, &p, x, y, 1.0)) {
+            if self.history.edit_rect(&mut self.doc, "Draw text", drawn, |layer| raster::draw_over(layer, &p, x, y)) {
                 // Undoing this step brings the text back as an editable box.
                 self.history.tag_last(Box::new(t.record(&style, color, bg)));
             }
@@ -589,7 +615,7 @@ impl PaintApp {
         if let Some(dir) = self.doc.path.as_ref().and_then(|p| p.parent()) {
             d = d.set_directory(dir);
         }
-        let Some(mut path) = d.save_file() else { return false };
+        let Some(mut path) = self.run_save_dialog(d) else { return false };
         let f = match Format::from_path(&path) {
             Some(f) => f,
             None => {
@@ -603,6 +629,17 @@ impl PaintApp {
         };
         // Choosing JPEG in Save as is when its quality is asked for.
         self.save_job(SaveJob::new(path, f, after), true)
+    }
+
+    #[cfg(not(test))]
+    fn run_save_dialog(&mut self, d: rfd::FileDialog) -> Option<PathBuf> {
+        d.save_file()
+    }
+
+    #[cfg(test)]
+    fn run_save_dialog(&mut self, _: rfd::FileDialog) -> Option<PathBuf> {
+        self.save_dialogs += 1;
+        None
     }
 
     /// What saving in format `f` would lose, in words (empty when nothing is lost).
@@ -724,9 +761,8 @@ impl PaintApp {
             if let Some(s) = self.shape.take() {
                 self.invalidate(s.bounds());
             }
-            if let Some(t) = self.text.take() {
-                self.invalidate(Rect::new(t.x as i32, t.y as i32, t.w as i32 + 2, t.h as i32 + 2));
-            }
+            self.invalidate_text();
+            self.text = None;
             self.restored_text = None;
             return;
         }
@@ -764,9 +800,8 @@ impl PaintApp {
         if self.history.redo_tag::<TextRecord>().is_some()
             && self.text.as_ref().zip(self.restored_text.as_ref()).is_some_and(|(t, orig)| t.text == *orig)
         {
-            if let Some(t) = self.text.take() {
-                self.invalidate(Rect::new(t.x as i32, t.y as i32, t.w as i32 + 2, t.h as i32 + 2));
-            }
+            self.invalidate_text();
+            self.text = None;
             self.restored_text = None;
         }
         // Nothing to redo while writing: leave the text box open rather than drawing it.
@@ -1119,6 +1154,9 @@ impl PaintApp {
     }
 
     pub fn toggle_layer_visibility(&mut self, i: usize) {
+        if i >= self.doc.layers.len() {
+            return;
+        }
         self.commit_pending();
         self.history.doc_edit(&mut self.doc, "Change layer visibility", |d| d.layers[i].visible = !d.layers[i].visible);
         self.invalidate_all();
@@ -1139,7 +1177,7 @@ impl PaintApp {
         self.history.doc_edit(&mut self.doc, "Flatten", |d| {
             let mut base = raster::new_pixmap(d.width, d.height);
             for l in d.layers.iter().filter(|l| l.visible) {
-                raster::draw_over(&mut base, &l.pixels, 0, 0, 1.0);
+                raster::draw_over(&mut base, &l.pixels, 0, 0);
             }
             d.layers = vec![crate::doc::Layer { name: "Layer 1".into(), visible: true, pixels: base.into() }];
             d.active = 0;
@@ -1208,6 +1246,23 @@ impl PaintApp {
         r
     }
 
+    fn overlay_state(&self) -> OverlayState {
+        let s = &self.settings;
+        let background = s.text.fill_background.then_some(s.secondary);
+        OverlayState {
+            shape: self.shape.as_ref().map(|s| s.key()),
+            selection: self
+                .selection
+                .as_ref()
+                .filter(|s| s.is_lifted() && !self.selection_drawn_separately())
+                .map(|s| (s.version, s.dest, self.transparent_key())),
+            text: self
+                .text
+                .as_ref()
+                .map(|t| (t.x.round() as i32, t.y.round() as i32, t.key(&s.text, s.primary, background, self.doc.dpi, s.smooth_edges))),
+        }
+    }
+
     /// A floating selection on the top-most visible layer is drawn as its own texture so that
     /// moving it doesn't recomposite the canvas every frame.
     pub fn selection_drawn_separately(&self) -> bool {
@@ -1231,7 +1286,7 @@ impl PaintApp {
     }
 
     /// Bring the canvas textures up to date with everything that changed since last frame.
-    pub fn update_canvas(&mut self, ctx: &egui::Context, overlays_changed: bool) {
+    pub fn update_canvas(&mut self, ctx: &egui::Context) {
         let size = (self.doc.width, self.doc.height);
         let side = (ctx.input(|i| i.max_texture_side).min(crate::doc::MAX_DIM as usize) as u32).max(256);
         if self.tiles.is_empty() || self.tex_size != size || self.max_side != side {
@@ -1240,7 +1295,9 @@ impl PaintApp {
             self.max_side = side;
             self.full_dirty = true;
         }
-        if overlays_changed {
+        let state = self.overlay_state();
+        if state != self.overlay_state {
+            self.overlay_state = state;
             let cur = self.overlay_rect();
             let prev = self.prev_overlay;
             self.invalidate(prev.union(&cur));
@@ -1280,12 +1337,15 @@ impl PaintApp {
                 mipmap_mode: None,
             };
             let image = |doc: &Document, r: Rect| {
-                let mut px = doc.composite(r, &ovs);
+                // Straight into the texture's memory: both hold premultiplied RGBA.
+                let mut pixels = vec![egui::Color32::TRANSPARENT; r.w as usize * r.h as usize];
+                let px: &mut [raster::Px] = bytemuck::cast_slice_mut(&mut pixels);
+                doc.composite_into(px, r, &ovs);
                 // Black-and-white mode shows what saving will write.
                 if doc.monochrome {
-                    raster::to_monochrome(&mut px);
+                    raster::bands(px, r.w as usize, |_, band| raster::monochrome(band));
                 }
-                ColorImage::from_rgba_premultiplied([r.w as usize, r.h as usize], px.data())
+                ColorImage::new([r.w as usize, r.h as usize], pixels)
             };
             if self.tiles.is_empty() {
                 let step = side as usize;
@@ -1490,12 +1550,13 @@ impl PaintApp {
         self.doc.path.is_none() && !self.history.is_dirty() && !self.history.can_undo()
     }
 
-    fn tick_recovery(&mut self) {
+    fn tick_recovery(&mut self, ctx: &egui::Context) {
         // A lifted selection has left a hole in its layer; wait until it lands.
         let lifted = self.selection.as_ref().is_some_and(|s| s.is_lifted());
-        if let Some(r) = self.recovery.as_mut() {
-            if !lifted {
-                r.tick(&self.doc, self.history.generation, self.history.is_dirty());
+        if let Some(r) = self.recovery.as_mut().filter(|_| !lifted) {
+            // Frames are only drawn when something happens: make sure of one when the copy is due.
+            if let Some(wait) = r.tick(&self.doc, self.history.generation, self.history.is_dirty()) {
+                ctx.request_repaint_after(wait);
             }
         }
     }
@@ -1654,7 +1715,7 @@ impl PaintApp {
             self.remember_window(ctx);
         }
         self.poll_background(ctx);
-        self.tick_recovery();
+        self.tick_recovery(ctx);
         if self.allow_close {
             self.persist_settings();
             if let Some(r) = self.recovery.take() {
@@ -1678,15 +1739,20 @@ impl PaintApp {
         let mut dropped = dropped.into_iter();
         if let Some(p) = dropped.next() {
             let extra: Vec<PathBuf> = dropped.collect();
-            if !extra.is_empty() && !ctx.input(|i| i.modifiers.command) {
-                self.open_extra_windows(extra);
-            }
-            if ctx.input(|i| i.modifiers.command) {
+            let import = ctx.input(|i| i.modifiers.command);
+            if import {
+                // One pasted picture floats at a time.
+                if !extra.is_empty() {
+                    self.notify("Only the first picture was imported.");
+                }
                 match io::load_pixmap(&p) {
                     Ok(px) => self.paste_pixmap(px),
                     Err(e) => self.error(format!("{e:#}")),
                 }
             } else {
+                if !extra.is_empty() {
+                    self.open_extra_windows(extra);
+                }
                 self.request(After::Open(Some(p)));
             }
         }
@@ -1720,6 +1786,7 @@ impl PaintApp {
         if self.show_thumbnail {
             crate::ui::chrome::thumbnail_window(self, &ctx);
         }
+        self.field_had_keyboard = ctx.text_edit_focused();
 
         #[cfg(target_os = "macos")]
         if !self.ephemeral {
@@ -1858,6 +1925,10 @@ impl eframe::App for PaintApp {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod driven;
 
 #[cfg(test)]
 mod tests {

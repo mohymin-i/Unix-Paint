@@ -9,7 +9,7 @@ use egui::{Key, Modifiers};
 /// Mouse and modifier gestures, which aren't shortcuts and can't be changed (listed in the
 /// shortcut editor for reference).
 pub const GESTURES: &[(&str, &str)] = &[
-    ("Esc", "Finish or cancel the current object, deselect, leave full screen"),
+    ("Esc", "Finish or cancel the current object, deselect, leave full screen; then Save as, if switched on in Settings"),
     ("Arrow keys", "Nudge a selection (Shift: 10 px)"),
     ("Shift while drawing", "Constrain lines to 45°, shapes to squares and circles"),
     ("Shift while resizing", "Keep a selection's proportions"),
@@ -141,6 +141,11 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
     if ctx.text_edit_focused() {
         return;
     }
+    // Esc belongs to an open menu (which closes) or to the text field that has just lost the
+    // keyboard to it.
+    if ctx.input(|i| i.key_pressed(Key::Escape)) && (egui::Popup::is_any_open(ctx) || app.field_had_keyboard) {
+        return;
+    }
     if app.fullscreen && sc(ctx, Modifiers::NONE, Key::Escape) {
         app.fullscreen = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -159,7 +164,13 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
         }
     }
 
-    // Esc always finishes or cancels what's in progress (not a configurable shortcut).
+    // Esc always finishes or cancels what's in progress (not a configurable shortcut). With
+    // nothing in progress it opens Save as, if that is switched on: on a press of its own, not
+    // when the key is held down a little too long to deselect.
+    let fresh = ctx.input(|i| {
+        i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()))
+            && !i.pointer.any_down()
+    });
     if sc(ctx, Modifiers::NONE, Key::Escape) {
         if let Some(s) = app.stroke.take() {
             app.invalidate(s.stroke.bbox);
@@ -169,8 +180,12 @@ pub fn handle(app: &mut PaintApp, ctx: &egui::Context) {
                 s.pts.pop();
             }
             app.commit_shape();
-        } else {
+        } else if app.canvas.cancel_drag() {
+            // A selection or text box being drawn out, or the canvas being resized.
+        } else if app.selection.is_some() {
             app.deselect();
+        } else if fresh && app.settings.esc_saves {
+            app.save_as(None);
         }
     }
 

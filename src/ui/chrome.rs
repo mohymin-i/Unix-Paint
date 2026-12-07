@@ -75,49 +75,45 @@ const QUICK_CHOICES: [(Action, &str); 9] = [
 
 fn quick_buttons(app: &mut PaintApp, ui: &mut Ui) {
     let pal = app.palette;
-    {
-        {
-                for (a, icon) in QUICK_CHOICES {
-                    if !app.settings.quick_access.iter().any(|id| id == a.id()) {
-                        continue;
-                    }
-                    let (enabled, label) = match a {
-                        Action::Undo => (app.can_undo(), app.undo_title()),
-                        Action::Redo => (app.can_redo(), app.redo_title()),
-                        Action::Cut | Action::Copy => (app.selection.is_some() || app.text.as_ref().is_some_and(|t| t.selected_text().is_some()), a.label().to_string()),
-                        _ => (true, a.label().to_string()),
-                    };
-                    let tip = tip(app, &label, a);
-                    let clicked = ui.add_enabled_ui(enabled, |ui| icon_button(ui, icon, false, 28.0, &tip).clicked()).inner;
-                    if clicked {
-                        let ctx = ui.ctx().clone();
-                        crate::ui::shortcuts::run(app, &ctx, a);
-                    }
-                }
-                // Choose what the quick-access toolbar holds, as in classic Paint.
-                let resp = icon_button(ui, ic::CARET_DOWN, false, 20.0, "Customize quick access toolbar");
-                egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    ui.label(egui::RichText::new("Show in quick access").small().color(pal.text_dim));
-                    for (a, icon) in QUICK_CHOICES {
-                        let mut on = app.settings.quick_access.iter().any(|id| id == a.id());
-                        if ui.checkbox(&mut on, format!("{icon}  {}", a.label())).changed() {
-                            app.settings.quick_access.retain(|id| id != a.id());
-                            if on {
-                                app.settings.quick_access.push(a.id().to_string());
-                            }
-                            app.persist_settings();
-                        }
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let theme_icon = if pal.dark { ic::SUN } else { ic::MOON };
-                    if icon_button(ui, theme_icon, false, 28.0, "Switch light / dark theme").clicked() {
-                        let ctx = ui.ctx().clone();
-                        app.set_theme(&ctx, if pal.dark { ThemePref::Light } else { ThemePref::Dark });
-                    }
-                });
+    for (a, icon) in QUICK_CHOICES {
+        if !app.settings.quick_access.iter().any(|id| id == a.id()) {
+            continue;
+        }
+        let (enabled, label) = match a {
+            Action::Undo => (app.can_undo(), app.undo_title()),
+            Action::Redo => (app.can_redo(), app.redo_title()),
+            Action::Cut | Action::Copy => (app.selection.is_some() || app.text.as_ref().is_some_and(|t| t.selected_text().is_some()), a.label().to_string()),
+            _ => (true, a.label().to_string()),
+        };
+        let tip = tip(app, &label, a);
+        let clicked = ui.add_enabled_ui(enabled, |ui| icon_button(ui, icon, false, 28.0, &tip).clicked()).inner;
+        if clicked {
+            let ctx = ui.ctx().clone();
+            crate::ui::shortcuts::run(app, &ctx, a);
         }
     }
+    // Choose what the quick-access toolbar holds, as in classic Paint.
+    let resp = icon_button(ui, ic::CARET_DOWN, false, 20.0, "Customize quick access toolbar");
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.label(egui::RichText::new("Show in quick access").small().color(pal.text_dim));
+        for (a, icon) in QUICK_CHOICES {
+            let mut on = app.settings.quick_access.iter().any(|id| id == a.id());
+            if ui.checkbox(&mut on, format!("{icon}  {}", a.label())).changed() {
+                app.settings.quick_access.retain(|id| id != a.id());
+                if on {
+                    app.settings.quick_access.push(a.id().to_string());
+                }
+                app.persist_settings();
+            }
+        }
+    });
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let theme_icon = if pal.dark { ic::SUN } else { ic::MOON };
+        if icon_button(ui, theme_icon, false, 28.0, "Switch light / dark theme").clicked() {
+            let ctx = ui.ctx().clone();
+            app.set_theme(&ctx, if pal.dark { ThemePref::Light } else { ThemePref::Dark });
+        }
+    });
 }
 
 fn file_menu(app: &mut PaintApp, ui: &mut Ui) {

@@ -1,5 +1,8 @@
 //! Paint for Unix — a rebuild of Windows Paint for Linux and macOS.
 
+// Nested `if let`s read more plainly here than let-chains.
+#![allow(clippy::collapsible_if)]
+
 mod app;
 mod brush;
 mod color;
@@ -71,6 +74,7 @@ fn main() -> eframe::Result {
                 println!("Usage: unix-paint [FILE...]");
                 println!("       unix-paint /p FILE            print FILE on the default printer");
                 println!("       unix-paint /pt FILE PRINTER   print FILE on PRINTER");
+                println!("       unix-paint --version          show the version");
                 println!("Each extra FILE opens in its own window.");
                 return Ok(());
             }

@@ -477,49 +477,47 @@ fn shapes_group(app: &mut PaintApp, ui: &mut Ui, compact: bool) {
 
 fn shape_media_buttons(app: &mut PaintApp, ui: &mut Ui) {
     let pal = app.palette;
-    {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-            let outline = app.settings.outline;
-            let resp = drop_button(ui, vec2(SMALL + 6.0, SMALL + 2.0), false, "Shape outline", |p, r| {
-                let rr = Rect::from_center_size(r.center() + vec2(0.0, 3.0), vec2(14.0, 11.0));
-                p.rect_stroke(rr, 2.0, EStroke::new(if outline == Media::None { 1.0 } else { 2.0 }, if outline == Media::None { pal.text_dim } else { pal.text }), egui::StrokeKind::Middle);
-            });
-            egui::Popup::menu(&resp).show(|ui| {
-                ui.label(egui::RichText::new("Shape outline").small().color(pal.text_dim));
-                for m in Media::ALL {
-                    if media_preview(ui, m, false, &pal).clicked() {
-                        app.settings.outline = m;
-                        if let Some(s) = app.shape.as_mut() {
-                            s.params.outline = m;
-                        }
-                        ui.close();
-                    }
-                }
-            });
-            let fill = app.settings.fill;
-            let fill_col = app.settings.secondary.to_egui();
-            let resp = drop_button(ui, vec2(SMALL + 6.0, SMALL + 2.0), false, "Shape fill", |p, r| {
-                let rr = Rect::from_center_size(r.center() + vec2(0.0, 3.0), vec2(14.0, 11.0));
-                if fill != Media::None {
-                    p.rect_filled(rr, 2.0, fill_col);
-                }
-                p.rect_stroke(rr, 2.0, EStroke::new(1.0, pal.text_dim), egui::StrokeKind::Middle);
-            });
-            egui::Popup::menu(&resp).show(|ui| {
-                ui.label(egui::RichText::new("Shape fill").small().color(pal.text_dim));
-                for m in Media::ALL {
-                    if media_preview(ui, m, true, &pal).clicked() {
-                        app.settings.fill = m;
-                        if let Some(s) = app.shape.as_mut() {
-                            s.params.fill = m;
-                        }
-                        ui.close();
-                    }
-                }
-            });
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+        let outline = app.settings.outline;
+        let resp = drop_button(ui, vec2(SMALL + 6.0, SMALL + 2.0), false, "Shape outline", |p, r| {
+            let rr = Rect::from_center_size(r.center() + vec2(0.0, 3.0), vec2(14.0, 11.0));
+            p.rect_stroke(rr, 2.0, EStroke::new(if outline == Media::None { 1.0 } else { 2.0 }, if outline == Media::None { pal.text_dim } else { pal.text }), egui::StrokeKind::Middle);
         });
-    }
+        egui::Popup::menu(&resp).show(|ui| {
+            ui.label(egui::RichText::new("Shape outline").small().color(pal.text_dim));
+            for m in Media::ALL {
+                if media_preview(ui, m, false, &pal).clicked() {
+                    app.settings.outline = m;
+                    if let Some(s) = app.shape.as_mut() {
+                        s.params.outline = m;
+                    }
+                    ui.close();
+                }
+            }
+        });
+        let fill = app.settings.fill;
+        let fill_col = app.settings.secondary.to_egui();
+        let resp = drop_button(ui, vec2(SMALL + 6.0, SMALL + 2.0), false, "Shape fill", |p, r| {
+            let rr = Rect::from_center_size(r.center() + vec2(0.0, 3.0), vec2(14.0, 11.0));
+            if fill != Media::None {
+                p.rect_filled(rr, 2.0, fill_col);
+            }
+            p.rect_stroke(rr, 2.0, EStroke::new(1.0, pal.text_dim), egui::StrokeKind::Middle);
+        });
+        egui::Popup::menu(&resp).show(|ui| {
+            ui.label(egui::RichText::new("Shape fill").small().color(pal.text_dim));
+            for m in Media::ALL {
+                if media_preview(ui, m, true, &pal).clicked() {
+                    app.settings.fill = m;
+                    if let Some(s) = app.shape.as_mut() {
+                        s.params.fill = m;
+                    }
+                    ui.close();
+                }
+            }
+        });
+    });
 }
 
 fn size_group(app: &mut PaintApp, ui: &mut Ui) {

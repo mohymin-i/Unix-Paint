@@ -857,6 +857,9 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                         "Choose your own keys for any command. There are none until you set them."
                     };
                     ui.label(egui::RichText::new(hint).small().color(pal.text_dim));
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut app.settings.esc_saves, "Esc opens Save as");
+                    ui.label(egui::RichText::new("When there is nothing to finish, cancel or close. Esc still does that first.").small().color(pal.text_dim));
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("Appearance").strong());
                     ui.horizontal(|ui| {
@@ -876,9 +879,6 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
                 if open_keys {
                     keep = false;
                     app.dialog = Some(Dialog::shortcut_editor(true));
-                }
-                if !keep {
-                    app.persist_settings();
                 }
             }
             Dialog::ShortcutEditor(ed) => {
@@ -906,6 +906,10 @@ pub fn show(app: &mut PaintApp, ctx: &egui::Context) {
     }
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         keep = false;
+    }
+    if !keep && matches!(dialog, Dialog::Settings | Dialog::ShortcutEditor(_)) {
+        // However it was closed (Esc, a click outside, its button).
+        app.persist_settings();
     }
     if keep && app.dialog.is_none() {
         app.dialog = Some(dialog);
@@ -1063,11 +1067,8 @@ fn shortcut_editor(ui: &mut Ui, app: &mut PaintApp, ed: &mut ShortcutEditor, kee
             ed.note = Some("The usual shortcuts are filled in.".into());
         }
     });
-    if !*keep {
-        app.persist_settings();
-        if ed.from_settings {
-            app.dialog = Some(Dialog::Settings);
-        }
+    if !*keep && ed.from_settings {
+        app.dialog = Some(Dialog::Settings);
     }
 }
 
@@ -1092,10 +1093,9 @@ fn print_preview(ui: &mut Ui, app: &mut PaintApp, p: &PrintState) {
     let size = vec2(iw * s, ih * s);
     let x = if p.center_h { area.center().x - size.x / 2.0 } else { area.left() };
     let y = if p.center_v { area.center().y - size.y / 2.0 } else { area.top() };
-    let img = egui::Rect::from_min_size(pos2(x, y), size).intersect(area);
     let tex = app.thumbnail_texture(ui.ctx());
+    // Clipped to the printable area, as an oversized picture is on paper.
     ui.painter().with_clip_rect(area).image(tex.id(), egui::Rect::from_min_size(pos2(x, y), size), egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-    let _ = img;
 }
 
 fn sv_square(ui: &mut Ui, c: &mut ColorState) {

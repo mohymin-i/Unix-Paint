@@ -124,15 +124,14 @@ impl History {
         let layer = doc.active;
         let before = raster::copy_rect(&doc.layers[layer].pixels, rect);
         f(doc.active_pixels_mut());
-        self.record_patch(doc, label, layer, rect, &before)
+        self.record_patch(doc, label, layer, rect, before)
     }
 
     /// Record that `rect` of `layer` used to hold `before` (rect-sized), keeping only the part
     /// that differs from the document now.
-    fn record_patch(&mut self, doc: &Document, label: &str, layer: usize, rect: Rect, before: &Pixmap) -> bool {
-        let after = raster::copy_rect(&doc.layers[layer].pixels, rect);
-        let Some(local) = changed_bounds(before, &after, Rect::new(0, 0, rect.w, rect.h)) else { return false };
-        let pixels = raster::copy_rect(before, local);
+    fn record_patch(&mut self, doc: &Document, label: &str, layer: usize, rect: Rect, before: Pixmap) -> bool {
+        let Some(local) = raster::changed_bounds(&before, &doc.layers[layer].pixels, rect.x, rect.y) else { return false };
+        let pixels = if (local.w, local.h) == (rect.w, rect.h) { before } else { raster::copy_rect(&before, local) };
         let (x, y) = (rect.x + local.x, rect.y + local.y);
         self.push(Step { id: 0, label: label.into(), change: Change::Patch { layer, x, y, pixels }, tag: None }, doc);
         true
@@ -166,7 +165,7 @@ impl History {
             return;
         }
         // Keep only the pixels that really changed.
-        let Some(rect) = changed_bounds(&full_before, now, doc.bounds()) else { return };
+        let Some(rect) = raster::changed_bounds(&full_before, now, 0, 0) else { return };
         let pixels = raster::copy_rect(&full_before, rect);
         self.push(Step { id: 0, label: label.into(), change: Change::Patch { layer, x: rect.x, y: rect.y, pixels }, tag: None }, doc);
     }
@@ -280,32 +279,6 @@ impl History {
     }
 }
 
-/// Bounding box of the pixels that differ between `a` and `b` inside `r` (same-sized pixmaps).
-fn changed_bounds(a: &Pixmap, b: &Pixmap, r: Rect) -> Option<Rect> {
-    if (a.width(), a.height()) != (b.width(), b.height()) {
-        return Some(r);
-    }
-    let w = a.width() as usize;
-    let (pa, pb) = (a.pixels(), b.pixels());
-    let (x0, x1) = (r.x as usize, r.right() as usize);
-    let row = |y: i32| {
-        let o = y as usize * w;
-        (&pa[o + x0..o + x1], &pb[o + x0..o + x1])
-    };
-    let top = (r.y..r.bottom()).find(|&y| { let (ra, rb) = row(y); ra != rb })?;
-    let bottom = (top..r.bottom()).rev().find(|&y| { let (ra, rb) = row(y); ra != rb })?;
-    let (mut left, mut right) = (x1, x0);
-    for y in top..=bottom {
-        let (ra, rb) = row(y);
-        if let Some(i) = ra.iter().zip(rb).position(|(p, q)| p != q) {
-            left = left.min(x0 + i);
-            let j = ra.iter().zip(rb).rposition(|(p, q)| p != q).unwrap_or(i);
-            right = right.max(x0 + j + 1);
-        }
-    }
-    Some(Rect::new(left as i32, top, (right - left) as i32, bottom - top + 1))
-}
-
 /// Returns the rectangle changed, or `None` when the change was structural.
 fn apply(doc: &mut Document, c: &mut Change, undo: bool) -> Option<Rect> {
     match c {
@@ -313,9 +286,7 @@ fn apply(doc: &mut Document, c: &mut Change, undo: bool) -> Option<Rect> {
             // Swap: the document gets the stored pixels and the patch keeps what was there.
             let r = Rect::new(*x, *y, pixels.width() as i32, pixels.height() as i32);
             if let Some(l) = doc.layers.get_mut(*layer) {
-                let current = raster::copy_rect(&l.pixels, r);
-                raster::put_rect(l.pixels_mut(), pixels, *x, *y);
-                *pixels = current;
+                raster::swap_rect(l.pixels_mut(), pixels, *x, *y);
             }
             Some(r)
         }

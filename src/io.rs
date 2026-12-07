@@ -4,6 +4,7 @@ use crate::color::Rgba;
 use crate::doc::{Document, Layer};
 use crate::raster;
 use anyhow::{Context, Result, anyhow, bail};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -203,7 +204,7 @@ fn decode_reader<R: std::io::BufRead + std::io::Seek>(reader: image::ImageReader
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).with_context(invalid)?;
     img.apply_orientation(orientation);
-    Ok(raster::from_image(&img.to_rgba8()))
+    Ok(raster::from_image(img.into_rgba8()))
 }
 
 pub fn load(path: &Path) -> Result<Document> {
@@ -290,7 +291,13 @@ pub fn save_with(doc: &Document, path: &Path, format: Format, opts: &SaveOptions
                     w.write_all(&bmp)?;
                 }
             }
-            Format::Gif => rgba.write_to(&mut w, image::ImageFormat::Gif)?,
+            Format::Gif => {
+                // Choosing the 256 colours from a sample: on a big photo, looking at every pixel
+                // takes many times as long for the same result.
+                let speed = (rgba.len() / 4 / 100_000).clamp(1, 10) as i32;
+                let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut w, speed);
+                enc.encode(rgba.as_raw(), rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8)?;
+            }
             Format::Tiff => rgba.write_to(&mut w, image::ImageFormat::Tiff)?,
             Format::WebP => rgba.write_to(&mut w, image::ImageFormat::WebP)?,
             Format::Ico => {
@@ -308,19 +315,38 @@ pub fn save_with(doc: &Document, path: &Path, format: Format, opts: &SaveOptions
                 r.write_to(&mut w, image::ImageFormat::Ico)?
             }
             Format::Png => {
-                let mut enc = png::Encoder::new(&mut w, rgba.width(), rgba.height());
-                enc.set_color(png::ColorType::Rgba);
-                enc.set_depth(png::BitDepth::Eight);
-                let ppu = (doc.dpi / 0.0254).round() as u32;
-                enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppu, yppu: ppu, unit: png::Unit::Meter }));
-                let mut writer = enc.write_header()?;
-                writer.write_image_data(rgba.as_raw())?;
-                writer.finish()?;
+                w.write_all(&encode_png(rgba.into_raw(), doc.width, doc.height, Some(doc.dpi), png::Compression::Balanced)?)?;
             }
             Format::Project => unreachable!(),
         }
         Ok(())
     })
+}
+
+/// Plain (not premultiplied) RGBA as a PNG: without the alpha channel if it is solid, which
+/// makes a smaller file in less time.
+fn encode_png(mut rgba: Vec<u8>, width: u32, height: u32, dpi: Option<f32>, compression: png::Compression) -> Result<Vec<u8>> {
+    let solid = rgba.as_chunks::<4>().0.iter().all(|c| c[3] == 255);
+    if solid {
+        let n = rgba.len() / 4;
+        for i in 1..n {
+            rgba.copy_within(i * 4..i * 4 + 3, i * 3);
+        }
+        rgba.truncate(n * 3);
+    }
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, width, height);
+    enc.set_color(if solid { png::ColorType::Rgb } else { png::ColorType::Rgba });
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(compression);
+    if let Some(dpi) = dpi {
+        let ppu = (dpi / 0.0254).round() as u32;
+        enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppu, yppu: ppu, unit: png::Unit::Meter }));
+    }
+    let mut writer = enc.write_header()?;
+    writer.write_image_data(&rgba)?;
+    writer.finish()?;
+    Ok(out)
 }
 
 fn flatten_onto(img: &image::RgbaImage, bg: Rgba) -> image::RgbaImage {
@@ -364,6 +390,15 @@ struct LayerHeader {
 }
 
 pub fn save_project(doc: &Document, path: &Path) -> Result<()> {
+    write_project(doc, path, png::Compression::Balanced)
+}
+
+/// Save a copy that won't be kept long: faster to write, though larger.
+pub fn save_project_quickly(doc: &Document, path: &Path) -> Result<()> {
+    write_project(doc, path, png::Compression::Fast)
+}
+
+fn write_project(doc: &Document, path: &Path, compression: png::Compression) -> Result<()> {
     let header = ProjectHeader {
         width: doc.width,
         height: doc.height,
@@ -381,8 +416,12 @@ pub fn save_project(doc: &Document, path: &Path) -> Result<()> {
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&(json.len() as u32).to_le_bytes());
     out.extend_from_slice(&json);
-    for l in &doc.layers {
-        let png = l.pixels.encode_png().map_err(|e| anyhow!("{e}"))?;
+    let pngs: Result<Vec<_>> = doc
+        .layers
+        .par_iter()
+        .map(|l| encode_png(raster::demultiplied(&l.pixels), doc.width, doc.height, None, compression))
+        .collect();
+    for png in pngs? {
         out.extend_from_slice(&(png.len() as u64).to_le_bytes());
         out.extend_from_slice(&png);
     }
@@ -409,21 +448,25 @@ pub fn load_project(path: &Path) -> Result<Document> {
         return Err(bad());
     }
     let mut off = json_end;
-    let mut layers = Vec::new();
+    let mut pngs = Vec::new();
     for lh in header.layers {
         let n = usize::try_from(u64::from_le_bytes(data.get(off..off + 8).ok_or_else(bad)?.try_into()?)).map_err(|_| bad())?;
         off += 8;
         let end = off.checked_add(n).ok_or_else(bad)?;
-        let png = data.get(off..end).ok_or_else(bad)?;
+        pngs.push((lh, data.get(off..end).ok_or_else(bad)?));
         off = end;
-        let mut pixels = Pixmap::decode_png(png).map_err(|_| bad())?;
+    }
+    let decode = |(lh, png): (LayerHeader, &[u8])| {
+        let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+        let mut pixels = raster::from_image(img.into_rgba8());
         if pixels.width() != header.width || pixels.height() != header.height {
             let mut p = raster::new_pixmap(header.width, header.height);
             raster::put_rect(&mut p, &pixels, 0, 0);
             pixels = p;
         }
-        layers.push(Layer { name: lh.name, visible: lh.visible, pixels: pixels.into() });
-    }
+        Some(Layer { name: lh.name, visible: lh.visible, pixels: pixels.into() })
+    };
+    let layers: Vec<Layer> = pngs.into_par_iter().map(decode).collect::<Option<_>>().ok_or_else(bad)?;
     if layers.is_empty() {
         return Err(bad());
     }
@@ -489,7 +532,7 @@ pub fn clipboard_set_image(p: &Pixmap) -> Result<()> {
             return Ok(());
         }
     }
-    let bytes = p.clone().take_demultiplied();
+    let bytes = raster::demultiplied(p);
     let img = arboard::ImageData { width: p.width() as usize, height: p.height() as usize, bytes: bytes.into() };
     match with_clipboard(|cb| cb.set_image(img)) {
         Ok(()) => {
@@ -563,7 +606,7 @@ pub fn clipboard_get_image() -> Result<Option<Pixmap>> {
         Ok(img) => {
             let rgba = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
                 .ok_or_else(|| anyhow!("bad clipboard image"))?;
-            return Ok(Some(raster::from_image(&rgba)));
+            return Ok(Some(raster::from_image(rgba)));
         }
         Err(e) => e,
     };

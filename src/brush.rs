@@ -62,10 +62,13 @@ impl BrushKind {
     pub fn size_range(self) -> (f32, f32) {
         match self {
             BrushKind::Pencil => (1.0, 50.0),
-            BrushKind::Oil | BrushKind::Crayon | BrushKind::Watercolor | BrushKind::Marker | BrushKind::NaturalPencil => {
-                (4.0, 248.0)
-            }
-            BrushKind::Airbrush | BrushKind::Eraser => (4.0, 248.0),
+            BrushKind::Oil
+            | BrushKind::Crayon
+            | BrushKind::Watercolor
+            | BrushKind::Marker
+            | BrushKind::NaturalPencil
+            | BrushKind::Airbrush
+            | BrushKind::Eraser => (4.0, 248.0),
             _ => (1.0, 248.0),
         }
     }
@@ -80,10 +83,6 @@ impl BrushKind {
             BrushKind::NaturalPencil => 8.0,
             _ => 30.0,
         }
-    }
-
-    pub fn default_opacity(self) -> f32 {
-        1.0
     }
 
 }
@@ -228,6 +227,8 @@ pub struct Stroke {
     rng: Rng,
     /// Oil bristle intensities across the nib.
     bristles: Vec<f32>,
+    /// All there is so far is the mark of the oil brush being put down, which has no direction yet.
+    oil_dab: bool,
     /// Pending dirty rectangle to refinish.
     dirty: Rect,
     /// Soft (anti-aliased) edges for the round brush, calligraphy, marker and solid shape media.
@@ -262,6 +263,7 @@ impl Stroke {
             last: None,
             rng,
             bristles,
+            oil_dab: false,
             dirty: Rect::new(0, 0, 0, 0),
             anti_alias: true,
             erase: kind == BrushKind::Eraser,
@@ -483,7 +485,19 @@ impl Stroke {
     fn oil(&mut self, a: (f32, f32), b: (f32, f32)) {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let len = dx.hypot(dy);
-        let (nx, ny) = if len > 0.01 { (-dy / len, dx / len) } else { (0.0, 1.0) };
+        let moved = len > 0.01;
+        if !moved && !self.bbox.is_empty() {
+            return; // no direction to lay the bristles across
+        }
+        if moved && self.oil_dab {
+            // Now there is one: the first mark would stick out of the stroke's end.
+            let r = self.bbox.clamp_to(self.cov.width(), self.cov.height());
+            raster::clear_rect(&mut self.cov, r);
+            // The dab may already be in the output (finished on an earlier frame): refinish it.
+            self.dirty = self.dirty.union(&r);
+        }
+        self.oil_dab = !moved;
+        let (nx, ny) = if moved { (-dy / len, dx / len) } else { (0.0, 1.0) };
         let n = self.bristles.len();
         let w = self.size;
         let bw = (w / n as f32 * 1.6).max(1.0);
@@ -512,30 +526,50 @@ impl Stroke {
             return None;
         }
         self.dirty = Rect::new(0, 0, 0, 0);
-        let t = textures();
-        let w = self.cov.width() as i32;
-        let blurred = if self.kind == BrushKind::Watercolor {
-            Some(box_blur_alpha(&self.cov, r, (self.size * 0.18).max(1.0) as i32))
-        } else {
-            None
-        };
-        let c = self.color;
-        let hard = self.aliased();
+        let w = self.cov.width() as usize;
         let cov = self.cov.pixels();
-        let out = self.out.pixels_mut();
+        let columns = r.x as usize..r.right() as usize;
+        let rows = r.y as usize * w..r.bottom() as usize * w;
         let replace = self.replace.as_ref().filter(|(l, _)| l.pixels().len() == cov.len());
-        for y in r.y..r.bottom() {
-            for x in r.x..r.right() {
-                let i = (y * w + x) as usize;
-                let k = cov[i].alpha() as f32 / 255.0;
-                if k <= 0.0 || replace.is_some_and(|(l, from)| l.pixels()[i] != *from) {
-                    out[i] = PremultipliedColorU8::TRANSPARENT;
+        let (kind, hard, color) = (self.kind, self.aliased(), self.color);
+        // Colour every covered pixel in the dirty rectangle; `ink` gets its coverage and position.
+        let paint = |out: &mut [PremultipliedColorU8], ink: InkRow| {
+            raster::bands(&mut out[rows.clone()], w, |first, band| {
+                for (i, row) in band.chunks_exact_mut(w).enumerate() {
+                    let y = r.y as usize + first + i;
+                    let at = y * w + r.x as usize..y * w + r.right() as usize;
+                    let out = &mut row[columns.clone()];
+                    ink(out, &cov[at.clone()], y as i32);
+                    if let Some((layer, from)) = replace {
+                        for (o, under) in out.iter_mut().zip(&layer.pixels()[at]) {
+                            if under != from {
+                                *o = PremultipliedColorU8::TRANSPARENT;
+                            }
+                        }
+                    }
+                }
+            });
+        };
+        let out = self.out.pixels_mut();
+        if let Some(flat) = flat_ink(kind, hard, color) {
+            // Colour depends on coverage alone: look it up.
+            paint(out, &|out, cov, _| {
+                for (o, c) in out.iter_mut().zip(cov) {
+                    *o = flat[c.alpha() as usize];
+                }
+            });
+            return Some(r);
+        }
+        let t = textures();
+        let blurred = if kind == BrushKind::Watercolor { box_blur_alpha(&self.cov, r, (self.size * 0.18).max(1.0) as i32) } else { Vec::new() };
+        paint(out, &|out, cov, y| {
+            for (n, (o, c)) in out.iter_mut().zip(cov).enumerate() {
+                if c.alpha() == 0 {
+                    *o = PremultipliedColorU8::TRANSPARENT;
                     continue;
                 }
-                let (alpha, shade) = match self.kind {
-                    BrushKind::Pencil | BrushKind::Eraser | BrushKind::Airbrush => (if k >= 0.5 { 1.0 } else { 0.0 }, 1.0),
-                    BrushKind::Brush | BrushKind::Calligraphy45 | BrushKind::Calligraphy135 => (if hard { step(k) } else { k }, 1.0),
-                    BrushKind::Marker => ((if hard { step(k) } else { k }) * 0.62, 1.0),
+                let (k, x) = (c.alpha() as f32 / 255.0, r.x + n as i32);
+                let (alpha, shade) = match kind {
                     BrushKind::Crayon => {
                         let g = tex(&t.coarse, x, y) * 0.6 + tex(&t.fine, x, y) * 0.4;
                         let a = smoothstep(0.30, 0.55, g);
@@ -549,27 +583,42 @@ impl Stroke {
                         let g = tex(&t.streak, x, y);
                         (smoothstep(0.05, 0.5, k) * (0.85 + 0.15 * g), 0.72 + 0.28 * k)
                     }
-                    BrushKind::Watercolor => {
-                        let bl = blurred.as_ref().unwrap();
-                        let bk = bl[((y - r.y) * r.w + (x - r.x)) as usize];
+                    // Watercolor (the others are handled above).
+                    _ => {
+                        let bk = blurred[((y - r.y) * r.w) as usize + n];
                         let edge = ((k - bk).max(0.0) * 3.0).min(1.0);
                         let g = tex(&t.coarse, x, y);
                         let a = (0.32 * k + 0.45 * edge) * (0.8 + 0.4 * g);
                         (a.min(1.0), 1.0 - 0.15 * edge)
                     }
                 };
-                let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let col = Rgba {
-                    r: (c.r as f32 * shade) as u8,
-                    g: (c.g as f32 * shade) as u8,
-                    b: (c.b as f32 * shade) as u8,
-                    a,
-                };
-                out[i] = col.premul();
+                *o = shaded(color, alpha, shade);
             }
-        }
+        });
         Some(r)
     }
+}
+
+/// Colours a row: (out, its coverage, y).
+type InkRow<'a> = &'a (dyn Fn(&mut [PremultipliedColorU8], &[PremultipliedColorU8], i32) + Sync);
+
+/// `c`, darkened to `shade`, with opacity `alpha`.
+fn shaded(c: Rgba, alpha: f32, shade: f32) -> PremultipliedColorU8 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Rgba { r: (c.r as f32 * shade) as u8, g: (c.g as f32 * shade) as u8, b: (c.b as f32 * shade) as u8, a }.premul()
+}
+
+/// For brushes without a texture: the colour of a pixel for each coverage (0-255).
+fn flat_ink(kind: BrushKind, hard: bool, color: Rgba) -> Option<[PremultipliedColorU8; 256]> {
+    let strength = match kind {
+        BrushKind::Pencil | BrushKind::Eraser | BrushKind::Airbrush | BrushKind::Brush | BrushKind::Calligraphy45 | BrushKind::Calligraphy135 => 1.0,
+        BrushKind::Marker => 0.62,
+        BrushKind::Crayon | BrushKind::NaturalPencil | BrushKind::Oil | BrushKind::Watercolor => return None,
+    };
+    Some(std::array::from_fn(|cov| {
+        let k = cov as f32 / 255.0;
+        if cov == 0 { PremultipliedColorU8::TRANSPARENT } else { shaded(color, (if hard { step(k) } else { k }) * strength, 1.0) }
+    }))
 }
 
 /// Hard edge: a pixel is either covered or not.
@@ -660,45 +709,72 @@ fn convex_hull(mut pts: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
 
 /// Box blur of the alpha channel inside `r` (reads up to `rad` outside it).
 fn box_blur_alpha(p: &Pixmap, r: Rect, rad: i32) -> Vec<f32> {
-    let (w, h) = (p.width() as i32, p.height() as i32);
+    let w = p.width() as i32;
     let src = p.pixels();
-    let ext = r.inflate(rad).clamp_to(w as u32, h as u32);
-    // horizontal pass over ext rows
-    let mut tmp = vec![0.0f32; (ext.w * ext.h) as usize];
-    for y in 0..ext.h {
-        let row = ((ext.y + y) * w) as usize;
-        let mut acc = 0.0;
-        let get = |x: i32| -> f32 {
-            if x < 0 || x >= w { 0.0 } else { src[row + x as usize].alpha() as f32 / 255.0 }
-        };
-        for x in (ext.x - rad)..=(ext.x + rad) {
-            acc += get(x);
-        }
-        for x in 0..ext.w {
-            tmp[(y * ext.w + x) as usize] = acc / (2 * rad + 1) as f32;
-            acc += get(ext.x + x + rad + 1) - get(ext.x + x - rad);
-        }
-    }
-    let mut out = vec![0.0f32; (r.w * r.h).max(0) as usize];
-    for x in 0..r.w {
-        let cx = r.x + x - ext.x;
-        for y in 0..r.h {
-            let cy = r.y + y - ext.y;
+    let ext = r.inflate(rad).clamp_to(p.width(), p.height());
+    let ew = ext.w as usize;
+    // Along the rows: a running sum.
+    let mut tmp = vec![0.0f32; ew * ext.h as usize];
+    raster::bands(&mut tmp, ew, |first, band| {
+        for (i, line) in band.chunks_exact_mut(ew).enumerate() {
+            let row = &src[((ext.y as usize + first + i) * w as usize)..][..w as usize];
+            let get = |x: i32| if x < 0 || x >= w { 0.0 } else { row[x as usize].alpha() as f32 / 255.0 };
             let mut acc = 0.0;
-            let mut n = 0;
-            for yy in (cy - rad).max(0)..=(cy + rad).min(ext.h - 1) {
-                acc += tmp[(yy * ext.w + cx) as usize];
-                n += 1;
+            for x in (ext.x - rad)..=(ext.x + rad) {
+                acc += get(x);
             }
-            out[(y * r.w + x) as usize] = acc / (2 * rad + 1).max(n) as f32;
+            for (x, t) in (ext.x..).zip(line) {
+                *t = acc / (2 * rad + 1) as f32;
+                acc += get(x + rad + 1) - get(x - rad);
+            }
         }
-    }
+    });
+    // Down the columns, a whole row at a time.
+    let rw = r.w.max(0) as usize;
+    let mut out = vec![0.0f32; rw * r.h.max(0) as usize];
+    let left = (r.x - ext.x) as usize;
+    raster::bands(&mut out, rw, |first, band| {
+        for (i, line) in band.chunks_exact_mut(rw).enumerate() {
+            let cy = r.y - ext.y + (first + i) as i32;
+            let rows = (cy - rad).max(0)..=(cy + rad).min(ext.h - 1);
+            let n = (2 * rad + 1) as f32;
+            for yy in rows {
+                let from = yy as usize * ew + left;
+                for (o, t) in line.iter_mut().zip(&tmp[from..from + rw]) {
+                    *o += t;
+                }
+            }
+            for o in line {
+                *o /= n;
+            }
+        }
+    });
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing sticks out where an oil stroke begins, or where the pointer rests.
+    #[test]
+    fn an_oil_stroke_has_no_spikes() {
+        let draw = |points: &[(f32, f32)]| {
+            let mut s = Stroke::new(BrushKind::Oil, Rgba::BLACK, 20.0, 1.0, 200, 200);
+            for p in points {
+                s.add_point(p.0, p.1);
+                s.finish();
+            }
+            s
+        };
+        let inked = |s: &Stroke, x: u32, y: u32| s.out.pixel(x, y).unwrap().alpha() > 0;
+        // Straight up and down: 20 wide and no more.
+        let s = draw(&[(50.0, 50.0), (50.0, 100.0), (50.0, 100.0), (50.0, 150.0)]);
+        assert!(inked(&s, 45, 80) && inked(&s, 55, 140));
+        assert!((0..45).chain(155..200).all(|y| (0..200).all(|x| !inked(&s, x, y))));
+        // A click still leaves a mark.
+        assert!(inked(&draw(&[(50.0, 50.0)]), 50, 50));
+    }
 
     #[test]
     fn pencil_draws_single_pixels() {

@@ -69,11 +69,11 @@ fn parse_key(s: &str) -> Option<(Modifiers, Key)> {
     for part in s.split('+') {
         match part.to_lowercase().as_str() {
             // As egui-winit reports ⌘ on macOS, and Ctrl elsewhere.
-            "ctrl" | "cmd" => m = m | if cfg!(target_os = "macos") { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::COMMAND },
+            "ctrl" | "cmd" => m |= if cfg!(target_os = "macos") { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::COMMAND },
             // The physical Control key, which on macOS is not the command key.
-            "control" => m = m | Modifiers::CTRL,
-            "shift" => m = m | Modifiers::SHIFT,
-            "alt" => m = m | Modifiers::ALT,
+            "control" => m |= Modifiers::CTRL,
+            "shift" => m |= Modifiers::SHIFT,
+            "alt" => m |= Modifiers::ALT,
             other => key = Key::from_name(other).or_else(|| Key::from_name(&other.to_uppercase())).or_else(|| Key::from_name(part)),
         }
     }
@@ -213,7 +213,7 @@ impl PaintApp {
                 }));
             }
             "type" => {
-                let text = line.splitn(2, ' ').nth(1).unwrap_or("").replace("\\n", "\n");
+                let text = line.split_once(' ').map(|x| x.1).unwrap_or("").replace("\\n", "\n");
                 raw.events.push(Event::Text(text));
             }
             "cmd" => self.script_command(parts.get(1).copied().unwrap_or(""), &parts[2..]),

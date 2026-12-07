@@ -1,7 +1,8 @@
 //! Pixel-level helpers on premultiplied tiny-skia pixmaps.
 
 use crate::color::Rgba;
-use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
+use rayon::prelude::*;
+use tiny_skia::{FilterQuality, IntSize, Pixmap, PixmapMut, PixmapPaint, PremultipliedColorU8, Transform};
 
 pub fn new_pixmap(w: u32, h: u32) -> Pixmap {
     Pixmap::new(w.max(1), h.max(1)).expect("pixmap allocation")
@@ -72,57 +73,195 @@ pub fn full_rect(p: &Pixmap) -> Rect {
     Rect::new(0, 0, p.width() as i32, p.height() as i32)
 }
 
-/// Copy a region out of a pixmap. Pixels outside the source are transparent.
+/// A pixel as stored in pixmaps: premultiplied RGBA.
+pub type Px = PremultipliedColorU8;
+
+/// Pictures up to this many pixels aren't worth spreading over several threads.
+const SMALL: usize = 64 * 1024;
+
+/// Call `f` with bands of whole rows of a picture `w` pixels wide, and the first row of each
+/// band: on several threads for a big picture, all at once for a small one.
+pub fn bands<T: Send>(data: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    if data.len() <= SMALL || w == 0 {
+        return f(0, data);
+    }
+    let rows = (SMALL / 2 / w).max(1);
+    data.par_chunks_mut(rows * w).enumerate().for_each(|(i, band)| f(i * rows, band));
+}
+
+/// Change every pixel on its own.
+fn each_pixel(p: &mut Pixmap, f: impl Fn(Px) -> Px + Sync) {
+    let w = p.width() as usize;
+    bands(p.pixels_mut(), w, |_, band| band.iter_mut().for_each(|px| *px = f(*px)));
+}
+
+/// The columns and rows of `r`, if it has any.
+fn rows_of(r: Rect) -> Option<(std::ops::Range<usize>, std::ops::Range<i32>)> {
+    (!r.is_empty()).then(|| (r.x as usize..r.right() as usize, r.y..r.bottom()))
+}
+
 /// Make a rectangle of `p` fully transparent.
 pub fn clear_rect(p: &mut Pixmap, r: Rect) {
-    let r = r.clamp_to(p.width(), p.height());
     let w = p.width() as usize;
+    let Some((cols, rows)) = rows_of(r.clamp_to(p.width(), p.height())) else { return };
     let px = p.pixels_mut();
-    for y in r.y..r.bottom() {
-        let o = y as usize * w;
-        px[o + r.x as usize..o + r.right() as usize].fill(PremultipliedColorU8::TRANSPARENT);
+    for y in rows {
+        px[y as usize * w..][cols.clone()].fill(Px::TRANSPARENT);
     }
 }
 
+/// Copy a region out of a pixmap. Pixels outside the source are transparent.
 pub fn copy_rect(src: &Pixmap, r: Rect) -> Pixmap {
     let mut out = new_pixmap(r.w.max(1) as u32, r.h.max(1) as u32);
-    out.draw_pixmap(
-        -r.x,
-        -r.y,
-        src.as_ref(),
-        &PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() },
-        Transform::identity(),
-        None,
-    );
+    put_rect(&mut out, src, -r.x, -r.y);
     out
 }
 
 /// Overwrite a region of `dst` with `src` (no blending) at (x, y).
 pub fn put_rect(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
-    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
-    let sw = src.width() as i32;
-    let r = Rect::new(x, y, sw, src.height() as i32).clamp_to(dw as u32, dh as u32);
-    if r.is_empty() {
-        return;
-    }
-    let s = src.pixels();
-    let d = dst.pixels_mut();
-    for yy in r.y..r.bottom() {
-        let so = ((yy - y) * sw + (r.x - x)) as usize;
-        let do_ = (yy * dw + r.x) as usize;
-        d[do_..do_ + r.w as usize].copy_from_slice(&s[so..so + r.w as usize]);
+    let (dw, sw) = (dst.width() as usize, src.width() as usize);
+    let r = Rect::new(x, y, sw as i32, src.height() as i32).clamp_to(dst.width(), dst.height());
+    let Some((cols, rows)) = rows_of(r) else { return };
+    let (s, d) = (src.pixels(), dst.pixels_mut());
+    let sx = (r.x - x) as usize;
+    for yy in rows {
+        let from = (yy - y) as usize * sw + sx;
+        d[yy as usize * dw..][cols.clone()].copy_from_slice(&s[from..from + r.w as usize]);
     }
 }
 
-pub fn draw_over(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32, opacity: f32) {
-    dst.draw_pixmap(
-        x,
-        y,
-        src.as_ref(),
-        &PixmapPaint { opacity, ..Default::default() },
-        Transform::identity(),
-        None,
-    );
+/// Exchange `b` (all of it) with the same-sized area of `a` at (x, y), which must lie inside `a`.
+pub fn swap_rect(a: &mut Pixmap, b: &mut Pixmap, x: i32, y: i32) {
+    let (aw, bw) = (a.width() as usize, b.width() as usize);
+    let (pa, pb) = (a.pixels_mut(), b.pixels_mut());
+    for (i, row) in pb.chunks_exact_mut(bw).enumerate() {
+        let at = (y as usize + i) * aw + x as usize;
+        pa[at..at + bw].swap_with_slice(row);
+    }
+}
+
+/// `x / 255` rounded to nearest, for `x` up to 255 * 255.
+#[inline(always)]
+fn div255(x: u16) -> u16 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Draw `src` over `dst` (or, with `erase`, cut it out of `dst`), pixel by pixel. The results are
+/// the ones tiny-skia's general pipeline gives, which takes ten times as long.
+fn blend_row(dst: &mut [Px], src: &[Px], opacity: f32, erase: bool) {
+    const ALPHA: u32 = u32::from_ne_bytes([0, 0, 0, 255]);
+    let dst: &mut [[u8; 4]] = bytemuck::cast_slice_mut(dst);
+    let src: &[[u8; 4]] = bytemuck::cast_slice(src);
+    for (d, s) in dst.chunks_mut(16).zip(src.chunks(16)) {
+        // Most of a layer or a stroke is empty or solid: look at 16 pixels at a time.
+        let (any, all) = s.iter().fold((0, !0), |(o, a), c| {
+            let v = u32::from_ne_bytes(*c);
+            (o | v, a & v)
+        });
+        if any == 0 {
+            continue;
+        }
+        if opacity >= 1.0 {
+            if all & ALPHA == ALPHA {
+                if erase { d.fill([0; 4]) } else { d.copy_from_slice(s) }
+                continue;
+            }
+            for (d, s) in d.iter_mut().zip(s) {
+                let ia = 255 - s[3] as u16;
+                for (d, s) in d.iter_mut().zip(s) {
+                    *d = div255(*d as u16 * ia) as u8 + if erase { 0 } else { *s };
+                }
+            }
+        } else {
+            const K: f32 = 1.0 / 255.0;
+            // Adding this leaves the number, rounded to nearest, in the low bits.
+            const ROUND: f32 = 12582912.0;
+            for (d, s) in d.iter_mut().zip(s) {
+                let ia = 1.0 - s[3] as f32 * K * opacity;
+                for (d, s) in d.iter_mut().zip(s) {
+                    let v = *d as f32 * K * ia + if erase { 0.0 } else { *s as f32 * K * opacity };
+                    *d = (v * 255.0 + ROUND).to_bits() as u8;
+                }
+            }
+        }
+    }
+}
+
+/// A picture to blend onto another, with its top left corner at (x, y).
+pub struct Ink<'a> {
+    pub src: &'a Pixmap,
+    pub x: i32,
+    pub y: i32,
+    pub opacity: f32,
+    /// Cut it out instead of drawing it.
+    pub erase: bool,
+}
+
+impl Ink<'_> {
+    /// Blend the part inside `clip` onto `dst`, which holds the pixels of `area`, row by row.
+    pub fn blend_into(&self, dst: &mut [Px], area: Rect, clip: Rect) {
+        let (dw, sw) = (area.w as usize, self.src.width() as usize);
+        let r = Rect::new(self.x, self.y, sw as i32, self.src.height() as i32).intersect(&area).intersect(&clip);
+        if r.is_empty() {
+            return;
+        }
+        let (s, n) = (self.src.pixels(), r.w as usize);
+        for y in r.y..r.bottom() {
+            let to = (y - area.y) as usize * dw + (r.x - area.x) as usize;
+            let from = (y - self.y) as usize * sw + (r.x - self.x) as usize;
+            blend_row(&mut dst[to..to + n], &s[from..from + n], self.opacity, self.erase);
+        }
+    }
+
+    /// Blend the part inside `clip` onto `dst`.
+    pub fn blend(&self, dst: &mut Pixmap, clip: Rect) {
+        let w = dst.width();
+        let r = clip.clamp_to(w, dst.height());
+        if r.is_empty() {
+            return;
+        }
+        let rows = r.y as usize * w as usize..r.bottom() as usize * w as usize;
+        bands(&mut dst.pixels_mut()[rows], w as usize, |y, band| {
+            let area = Rect::new(0, r.y + y as i32, w as i32, (band.len() / w as usize) as i32);
+            self.blend_into(band, area, r);
+        });
+    }
+}
+
+pub fn draw_over(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
+    let all = full_rect(dst);
+    Ink { src, x, y, opacity: 1.0, erase: false }.blend(dst, all);
+}
+
+/// Bounding box of the pixels of `a` that differ from `b`'s, where `a` lies over `b` with its top
+/// left corner at (x, y), all inside `b`. In `a`'s coordinates; `None` when they are the same.
+pub fn changed_bounds(a: &Pixmap, b: &Pixmap, x: i32, y: i32) -> Option<Rect> {
+    let (aw, bw) = (a.width() as usize, b.width() as usize);
+    let (pa, pb): (&[u32], &[u32]) = (bytemuck::cast_slice(a.pixels()), bytemuck::cast_slice(b.pixels()));
+    let row = |i: usize| {
+        let at = (y as usize + i) * bw + x as usize;
+        (&pa[i * aw..(i + 1) * aw], &pb[at..at + aw])
+    };
+    let differs = |i: &usize| {
+        let (ra, rb) = row(*i);
+        ra != rb
+    };
+    let h = a.height() as usize;
+    let top = (0..h).find(differs)?;
+    let bottom = (top..h).rev().find(differs)?;
+    let (mut left, mut right) = (aw, 0);
+    for i in top..=bottom {
+        let (ra, rb) = row(i);
+        // Only the columns outside the box so far can still widen it.
+        if ra[..left] != rb[..left] {
+            left = ra.iter().zip(rb).position(|(p, q)| p != q).unwrap_or(left);
+        }
+        if ra[right..] != rb[right..] {
+            right = ra.iter().zip(rb).rposition(|(p, q)| p != q).map_or(right, |j| j + 1);
+        }
+    }
+    Some(Rect::new(left as i32, top as i32, (right - left) as i32, (bottom - top + 1) as i32))
 }
 
 pub fn get_pixel(p: &Pixmap, x: i32, y: i32) -> Option<Rgba> {
@@ -137,83 +276,135 @@ pub fn get_pixel(p: &Pixmap, x: i32, y: i32) -> Option<Rgba> {
 /// the caller can save just that rectangle for undo before filling. `tolerance` is the largest
 /// per-channel difference that still matches (0 = exact).
 pub fn flood_region(p: &Pixmap, sx: i32, sy: i32, tolerance: u8) -> Option<(Rect, Vec<u64>)> {
-    let w = p.width() as i32;
-    let h = p.height() as i32;
+    let (w, h) = (p.width() as i32, p.height() as i32);
     if sx < 0 || sy < 0 || sx >= w || sy >= h {
         return None;
     }
-    let px = p.pixels();
+    let px: &[u32] = bytemuck::cast_slice(p.pixels());
     let target = px[(sy * w + sx) as usize];
-    let t = tolerance as i32;
-    let matches = |c: PremultipliedColorU8| -> bool {
-        if t == 0 {
-            return c == target;
+    let (at, w, h) = ((sx as usize, sy as usize), w as usize, h as usize);
+    if tolerance == 0 {
+        return Some(flood(px, w, h, at, |c| c == target));
+    }
+    let t = target.to_ne_bytes();
+    Some(flood(px, w, h, at, move |c| {
+        c.to_ne_bytes().iter().zip(t).fold(true, |ok, (a, b)| ok & (a.abs_diff(b) <= tolerance))
+    }))
+}
+
+/// How many pixels at the start of `row` match (or, with `want` false, don't).
+#[inline(always)]
+fn run(row: &[u32], want: bool, matches: impl Fn(u32) -> bool) -> usize {
+    let mut n = 0;
+    for c in row.as_chunks::<16>().0 {
+        // Without a way out halfway, the compiler compares all 16 at once.
+        if !c.iter().fold(true, |ok, &v| ok & (matches(v) == want)) {
+            break;
         }
-        (c.red() as i32 - target.red() as i32).abs() <= t
-            && (c.green() as i32 - target.green() as i32).abs() <= t
-            && (c.blue() as i32 - target.blue() as i32).abs() <= t
-            && (c.alpha() as i32 - target.alpha() as i32).abs() <= t
+        n += 16;
+    }
+    n + row[n..].iter().take_while(|&&v| matches(v) == want).count()
+}
+
+/// `flood_region` for one way of matching. Works on whole runs of matching pixels: a run is
+/// either all in the region or not at all, so one bit of the mask tells whether it's done.
+fn flood(px: &[u32], w: usize, h: usize, (sx, sy): (usize, usize), matches: impl Fn(u32) -> bool + Copy) -> (Rect, Vec<u64>) {
+    let mut mask = vec![0u64; (w * h).div_ceil(64)];
+    let done = |m: &[u64], i: usize| m[i >> 6] & (1 << (i & 63)) != 0;
+    // The whole run around `x`, which matches.
+    let widen = |row: &[u32], x: usize| {
+        let l = x - row[..x].iter().rev().take_while(|&&v| matches(v)).count();
+        (l, x + run(&row[x..], true, matches))
     };
-    let mut mask = vec![0u64; ((w as usize) * (h as usize)).div_ceil(64)];
-    let is_set = |m: &[u64], i: usize| m[i >> 6] & (1 << (i & 63)) != 0;
-    let free = |m: &[u64], i: usize| !is_set(m, i) && matches(px[i]);
-    let mut stack = vec![(sx, sy)];
-    let (mut minx, mut miny, mut maxx, mut maxy) = (sx, sy, sx, sy);
-    while let Some((x, y)) = stack.pop() {
-        let row = (y * w) as usize;
-        if !free(&mask, row + x as usize) {
-            continue;
-        }
-        let mut l = x;
-        while l > 0 && free(&mask, row + (l - 1) as usize) {
-            l -= 1;
-        }
-        let mut r = x;
-        while r < w - 1 && free(&mask, row + (r + 1) as usize) {
-            r += 1;
-        }
-        for i in l..=r {
-            let k = row + i as usize;
-            mask[k >> 6] |= 1 << (k & 63);
-        }
-        minx = minx.min(l);
-        maxx = maxx.max(r);
-        miny = miny.min(y);
-        maxy = maxy.max(y);
-        for ny in [y - 1, y + 1] {
-            if ny < 0 || ny >= h {
+    // Runs to look above and below of: (row, first column, end column).
+    let mut todo = Vec::new();
+    let (mut minx, mut maxx, mut miny, mut maxy) = (sx, sx, sy, sy);
+    let mut take = |mask: &mut [u64], todo: &mut Vec<(usize, usize, usize)>, y: usize, l: usize, r: usize| {
+        set_bits(mask, y * w + l, y * w + r);
+        todo.push((y, l, r));
+        (minx, maxx, miny, maxy) = (minx.min(l), maxx.max(r - 1), miny.min(y), maxy.max(y));
+    };
+    let (l, r) = widen(&px[sy * w..(sy + 1) * w], sx);
+    take(&mut mask, &mut todo, sy, l, r);
+    while let Some((y, l, r)) = todo.pop() {
+        for ny in [y.wrapping_sub(1), y + 1] {
+            if ny >= h {
                 continue;
             }
-            let nrow = (ny * w) as usize;
-            let mut i = l;
-            while i <= r {
-                if free(&mask, nrow + i as usize) {
-                    stack.push((i, ny));
-                    // skip the rest of this run
-                    while i <= r && free(&mask, nrow + i as usize) {
-                        i += 1;
-                    }
+            let row = &px[ny * w..(ny + 1) * w];
+            let mut x = l;
+            while x < r {
+                x += run(&row[x..r], false, matches);
+                if x >= r {
+                    break;
                 }
-                i += 1;
+                if done(&mask, ny * w + x) {
+                    // Already taken (often the run we came from): skip to its end.
+                    x += set_run(&mask, ny * w + x, ny * w + r);
+                } else {
+                    let (a, b) = if x == l { widen(row, x) } else { (x, x + run(&row[x..], true, matches)) };
+                    take(&mut mask, &mut todo, ny, a, b);
+                    x = b;
+                }
             }
         }
     }
-    Some((Rect::new(minx, miny, maxx - minx + 1, maxy - miny + 1), mask))
+    (Rect::new(minx as i32, miny as i32, (maxx - minx + 1) as i32, (maxy - miny + 1) as i32), mask)
+}
+
+/// Set bits `a..b` (`a < b`).
+fn set_bits(m: &mut [u64], a: usize, b: usize) {
+    let (first, last) = (a >> 6, (b - 1) >> 6);
+    let (head, tail) = (!0 << (a & 63), !0 >> (63 - ((b - 1) & 63)));
+    if first == last {
+        m[first] |= head & tail;
+    } else {
+        m[first] |= head;
+        m[first + 1..last].fill(!0);
+        m[last] |= tail;
+    }
+}
+
+/// How many bits from `a` on are set, looking no further than `end`.
+fn set_run(m: &[u64], a: usize, end: usize) -> usize {
+    let mut i = a;
+    while i < end {
+        let ones = (!(m[i >> 6] >> (i & 63))).trailing_zeros() as usize;
+        let left = 64 - (i & 63);
+        i += ones.min(left);
+        if ones < left {
+            break;
+        }
+    }
+    i.min(end) - a
 }
 
 /// Paint `color` over the pixels set in a mask from `flood_region`, within `r`.
 pub fn fill_mask(p: &mut Pixmap, mask: &[u64], r: Rect, color: Rgba) {
     let w = p.width() as usize;
     let fill = color.premul();
-    let px = p.pixels_mut();
-    for y in r.y..r.bottom() {
-        for x in r.x..r.right() {
-            let k = y as usize * w + x as usize;
-            if mask[k >> 6] & (1 << (k & 63)) != 0 {
-                px[k] = fill;
+    let rows = r.y as usize * w..r.bottom() as usize * w;
+    bands(&mut p.pixels_mut()[rows], w, |y, band| {
+        for (i, row) in band.chunks_exact_mut(w).enumerate() {
+            let start = (r.y as usize + y + i) * w;
+            let (mut k, end) = (start + r.x as usize, start + r.right() as usize);
+            while k < end {
+                // To the next set bit, then as far as the bits stay set.
+                let rest = mask[k >> 6] >> (k & 63);
+                if rest == 0 {
+                    k = (k | 63) + 1;
+                    continue;
+                }
+                k += rest.trailing_zeros() as usize;
+                if k >= end {
+                    break;
+                }
+                let n = set_run(mask, k, end);
+                row[k - start..k - start + n].fill(fill);
+                k += n;
             }
         }
-    }
+    });
 }
 
 /// Scan-line flood fill of the contiguous region matching the seed pixel.
@@ -236,12 +427,12 @@ pub fn flip_h(p: &Pixmap) -> Pixmap {
     let (w, h) = (p.width() as usize, p.height() as usize);
     let mut out = new_pixmap(w as u32, h as u32);
     let s = p.pixels();
-    let d = out.pixels_mut();
-    for y in 0..h {
-        for x in 0..w {
-            d[y * w + x] = s[y * w + (w - 1 - x)];
+    bands(out.pixels_mut(), w, |y, band| {
+        for (to, from) in band.chunks_exact_mut(w).zip(s[y * w..].chunks_exact(w)) {
+            to.copy_from_slice(from);
+            to.reverse();
         }
-    }
+    });
     out
 }
 
@@ -266,17 +457,30 @@ pub fn rotate_quarter(p: &Pixmap, quarters: u32) -> Pixmap {
     let (nw, nh) = if q == 2 { (w, h) } else { (h, w) };
     let mut out = new_pixmap(nw as u32, nh as u32);
     let s = p.pixels();
-    let d = out.pixels_mut();
-    for y in 0..h {
-        for x in 0..w {
-            let (nx, ny) = match q {
-                1 => (h - 1 - y, x),
-                2 => (w - 1 - x, h - 1 - y),
-                _ => (y, w - 1 - x),
-            };
-            d[ny * nw + nx] = s[y * w + x];
+    bands(out.pixels_mut(), nw, |first, band| {
+        if q == 2 {
+            for (i, row) in band.chunks_exact_mut(nw).enumerate() {
+                let y = h - 1 - (first + i);
+                row.copy_from_slice(&s[y * w..(y + 1) * w]);
+                row.reverse();
+            }
+            return;
         }
-    }
+        // A row of the result is a column of the source. Square blocks keep both in the cache.
+        const B: usize = 32;
+        let rows = band.len() / nw;
+        for by in (0..rows).step_by(B) {
+            for bx in (0..nw).step_by(B) {
+                for i in by..(by + B).min(rows) {
+                    let x = if q == 1 { first + i } else { w - 1 - (first + i) };
+                    for nx in bx..(bx + B).min(nw) {
+                        let y = if q == 1 { h - 1 - nx } else { nx };
+                        band[i * nw + nx] = s[y * w + x];
+                    }
+                }
+            }
+        }
+    });
     out
 }
 
@@ -298,9 +502,19 @@ pub fn rotate_any(p: &Pixmap, degrees: f32, smooth: bool) -> Pixmap {
     let t = Transform::from_translate(nw / 2.0, nh / 2.0)
         .pre_rotate(d)
         .pre_translate(-w / 2.0, -h / 2.0);
-    let quality = if smooth { FilterQuality::Bicubic } else { FilterQuality::Nearest };
-    out.draw_pixmap(0, 0, p.as_ref(), &PixmapPaint { quality, ..Default::default() }, t, None);
+    draw_transformed(&mut out, p, t, if smooth { FilterQuality::Bicubic } else { FilterQuality::Nearest });
     out
+}
+
+/// Draw `src` through `t`, in bands of rows on several threads when the picture is big.
+pub fn draw_transformed(dst: &mut Pixmap, src: &Pixmap, t: Transform, quality: FilterQuality) {
+    let w = dst.width();
+    bands(dst.pixels_mut(), w as usize, |y, band| {
+        let h = (band.len() / w as usize) as u32;
+        if let Some(mut part) = PixmapMut::from_bytes(bytemuck::cast_slice_mut(band), w, h) {
+            part.draw_pixmap(0, 0, src.as_ref(), &PixmapPaint { quality, ..Default::default() }, t.post_translate(0.0, -(y as f32)), None);
+        }
+    });
 }
 
 /// Resize with the chosen resampling: smooth (area-average / bicubic) or nearest-neighbour.
@@ -330,14 +544,7 @@ pub fn resize(p: &Pixmap, nw: u32, nh: u32) -> Pixmap {
     let mut out = new_pixmap(nw, nh);
     let sx = nw as f32 / p.width() as f32;
     let sy = nh as f32 / p.height() as f32;
-    out.draw_pixmap(
-        0,
-        0,
-        p.as_ref(),
-        &PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() },
-        Transform::from_scale(sx, sy),
-        None,
-    );
+    draw_transformed(&mut out, p, Transform::from_scale(sx, sy), FilterQuality::Bicubic);
     out
 }
 
@@ -373,21 +580,30 @@ pub fn thumbnail(p: &Pixmap, tw: u32, th: u32) -> Pixmap {
 pub fn resize_nearest(p: &Pixmap, nw: u32, nh: u32) -> Pixmap {
     let nw = nw.max(1);
     let nh = nh.max(1);
-    let (w, h) = (p.width(), p.height());
+    let (w, h) = (p.width() as usize, p.height() as usize);
     let mut out = new_pixmap(nw, nh);
+    let (nw, nh) = (nw as usize, nh as usize);
     let s = p.pixels();
-    let d = out.pixels_mut();
-    for y in 0..nh {
-        let sy = ((y as u64 * h as u64) / nh as u64) as u32;
-        for x in 0..nw {
-            let sx = ((x as u64 * w as u64) / nw as u64) as u32;
-            d[(y * nw + x) as usize] = s[(sy * w + sx) as usize];
+    let columns: Vec<usize> = (0..nw).map(|x| x * w / nw).collect();
+    bands(out.pixels_mut(), nw, |first, band| {
+        let mut last = None;
+        for i in 0..band.len() / nw {
+            let sy = (first + i) * h / nh;
+            if last == Some(sy) {
+                // Enlarging: the same row again.
+                band.copy_within((i - 1) * nw..i * nw, i * nw);
+            } else {
+                let row = &s[sy * w..(sy + 1) * w];
+                for (d, &x) in band[i * nw..(i + 1) * nw].iter_mut().zip(&columns) {
+                    *d = row[x];
+                }
+            }
+            last = Some(sy);
         }
-    }
+    });
     out
 }
 
-/// Skew in degrees; horizontal shifts rows, vertical shifts columns. Canvas grows to fit.
 /// Size of the image `skew` produces for a `w` × `h` input.
 pub fn skewed_size(w: u32, h: u32, h_deg: f32, v_deg: f32) -> (f32, f32) {
     let (w, h) = (w as f32, h as f32);
@@ -396,6 +612,7 @@ pub fn skewed_size(w: u32, h: u32, h_deg: f32, v_deg: f32) -> (f32, f32) {
     ((w + (h * kx).abs()).ceil().max(1.0), (h + (w * ky).abs()).ceil().max(1.0))
 }
 
+/// Skew in degrees; horizontal shifts rows, vertical shifts columns. Canvas grows to fit.
 pub fn skew(p: &Pixmap, h_deg: f32, v_deg: f32, smooth: bool) -> Pixmap {
     let (w, h) = (p.width() as f32, p.height() as f32);
     let kx = h_deg.to_radians().tan();
@@ -405,21 +622,25 @@ pub fn skew(p: &Pixmap, h_deg: f32, v_deg: f32, smooth: bool) -> Pixmap {
     let oy = if ky < 0.0 { -w * ky } else { 0.0 };
     let mut out = new_pixmap(nw as u32, nh as u32);
     let t = Transform::from_row(1.0, ky, kx, 1.0, ox, oy);
-    let quality = if smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest };
-    out.draw_pixmap(0, 0, p.as_ref(), &PixmapPaint { quality, ..Default::default() }, t, None);
+    draw_transformed(&mut out, p, t, if smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest });
     out
 }
 
 pub fn invert(p: &mut Pixmap) {
-    for px in p.pixels_mut() {
+    each_pixel(p, |px| {
         let a = px.alpha();
-        *px = PremultipliedColorU8::from_rgba(a - px.red(), a - px.green(), a - px.blue(), a).unwrap();
-    }
+        Px::from_rgba(a - px.red(), a - px.green(), a - px.blue(), a).unwrap()
+    });
 }
 
 /// Convert to pure black & white (Paint's monochrome mode).
 pub fn to_monochrome(p: &mut Pixmap) {
-    for px in p.pixels_mut() {
+    let w = p.width() as usize;
+    bands(p.pixels_mut(), w, |_, band| monochrome(band));
+}
+
+pub fn monochrome(pixels: &mut [Px]) {
+    for px in pixels {
         let c = px.demultiply();
         if c.alpha() == 0 {
             continue;
@@ -432,35 +653,188 @@ pub fn to_monochrome(p: &mut Pixmap) {
 }
 
 pub fn to_image(p: &Pixmap) -> image::RgbaImage {
-    let data = p.clone().take_demultiplied();
-    image::RgbaImage::from_raw(p.width(), p.height(), data).expect("size")
+    image::RgbaImage::from_raw(p.width(), p.height(), demultiplied(p)).expect("size")
 }
 
-pub fn from_image(img: &image::RgbaImage) -> Pixmap {
-    let mut p = new_pixmap(img.width(), img.height());
-    for (d, s) in p.pixels_mut().iter_mut().zip(img.pixels()) {
-        *d = Rgba { r: s[0], g: s[1], b: s[2], a: s[3] }.premul();
-    }
-    p
+/// The pixels as plain (not premultiplied) RGBA bytes.
+pub fn demultiplied(p: &Pixmap) -> Vec<u8> {
+    let mut data = p.data().to_vec();
+    bands(&mut data, p.width() as usize * 4, |_, band| {
+        for px in band.as_chunks_mut::<4>().0.iter_mut().filter(|c| c[3] != 255) {
+            let c = Rgba::from_premul(Px::from_rgba(px[0], px[1], px[2], px[3]).unwrap_or(Px::TRANSPARENT));
+            px.copy_from_slice(&[c.r, c.g, c.b, c.a]);
+        }
+    });
+    data
+}
+
+pub fn from_image(img: image::RgbaImage) -> Pixmap {
+    let (w, h) = img.dimensions();
+    let mut data = img.into_raw();
+    bands(&mut data, w as usize * 4, |_, band| {
+        for px in band.as_chunks_mut::<4>().0.iter_mut().filter(|c| c[3] != 255) {
+            let c = Rgba { r: px[0], g: px[1], b: px[2], a: px[3] }.premul();
+            px.copy_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+        }
+    });
+    IntSize::from_wh(w, h).and_then(|size| Pixmap::from_vec(data, size)).unwrap_or_else(|| new_pixmap(w, h))
 }
 
 pub fn has_transparency(p: &Pixmap) -> bool {
     p.pixels().iter().any(|c| c.alpha() != 255)
 }
 
-/// Replace every pixel equal (ignoring tiny AA differences) to `key` with transparency.
+/// Make every pixel of exactly the colour `key` transparent (transparent selection keys out
+/// colour 2, which is always opaque; a translucent key leaves the picture alone).
 pub fn key_out(p: &mut Pixmap, key: Rgba) {
     let k = key.premul();
-    for px in p.pixels_mut() {
-        if px.alpha() == 255 && *px == k {
-            *px = PremultipliedColorU8::TRANSPARENT;
-        }
+    if k.alpha() == 255 {
+        each_pixel(p, |px| if px == k { Px::TRANSPARENT } else { px });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) % n as u64) as u32
+        }
+    }
+
+    /// Every combination of source alpha and a spread of colours over every kind of destination.
+    #[test]
+    fn blending_matches_tiny_skia() {
+        let mut rnd = Random(1);
+        let (w, h) = (512u32, 512u32);
+        let mut random = |x: u32, y: u32, alphas: u32| {
+            // Stretches of empty and of solid pixels too, which take the short cuts.
+            let a = match (x / 40 + y / 7) % 5 {
+                0 => 0,
+                1 => 255,
+                _ => (x + y * 3) % alphas,
+            };
+            let mut c = || rnd.below(a + 1) as u8;
+            Px::from_rgba(c(), c(), c(), a as u8).unwrap()
+        };
+        let mut picture = |alphas| {
+            let mut p = new_pixmap(w, h);
+            for (i, px) in p.pixels_mut().iter_mut().enumerate() {
+                *px = random(i as u32 % w, i as u32 / w, alphas);
+            }
+            p
+        };
+        let (src, dst) = (picture(256), picture(251));
+        for (opacity, erase) in [(1.0, false), (1.0, true), (0.6, false), (0.05, false), (0.93, false)] {
+            for (x, y) in [(0, 0), (-37, 21), (101, -300), (600, 0)] {
+                let mut ours = dst.clone();
+                Ink { src: &src, x, y, opacity, erase }.blend(&mut ours, full_rect(&dst));
+                let mut theirs = dst.clone();
+                let blend_mode = if erase { tiny_skia::BlendMode::DestinationOut } else { tiny_skia::BlendMode::SourceOver };
+                theirs.draw_pixmap(x, y, src.as_ref(), &PixmapPaint { opacity, blend_mode, ..Default::default() }, Transform::identity(), None);
+                assert!(ours == theirs, "opacity {opacity}, erase {erase}, at {x}, {y}");
+            }
+        }
+        // A clip leaves everything outside it alone.
+        let clip = Rect::new(30, 40, 200, 300);
+        let mut clipped = dst.clone();
+        Ink { src: &src, x: 5, y: 6, opacity: 1.0, erase: false }.blend(&mut clipped, clip);
+        let mut expected = dst.clone();
+        let mut all = dst.clone();
+        draw_over(&mut all, &src, 5, 6);
+        put_rect(&mut expected, &copy_rect(&all, clip), clip.x, clip.y);
+        assert!(clipped == expected);
+    }
+
+    /// The fill against the simplest possible one, on pictures from nearly empty to noisy.
+    #[test]
+    fn flood_region_matches_a_plain_search() {
+        let mut rnd = Random(7);
+        for round in 0..300 {
+            let (w, h) = (1 + rnd.below(150) as i32, 1 + rnd.below(40) as i32);
+            let walls = rnd.below(60);
+            let mut p = new_pixmap(w as u32, h as u32);
+            for px in p.pixels_mut() {
+                let v = if rnd.below(100) < walls { 200 } else { rnd.below(3) as u8 };
+                *px = Rgba::rgb(v, 0, 0).premul();
+            }
+            let tolerance = if round % 2 == 0 { 0 } else { 2 };
+            let (sx, sy) = (rnd.below(w as u32) as i32, rnd.below(h as u32) as i32);
+            let at = |x: i32, y: i32| p.pixels()[(y * w + x) as usize].red();
+            let mut seen = vec![false; (w * h) as usize];
+            let mut todo = vec![(sx, sy)];
+            let (mut x0, mut y0, mut x1, mut y1) = (sx, sy, sx, sy);
+            while let Some((x, y)) = todo.pop() {
+                if x < 0 || y < 0 || x >= w || y >= h || seen[(y * w + x) as usize] || at(x, y).abs_diff(at(sx, sy)) > tolerance {
+                    continue;
+                }
+                seen[(y * w + x) as usize] = true;
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                todo.extend([(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]);
+            }
+            let (r, mask) = flood_region(&p, sx, sy, tolerance).unwrap();
+            assert_eq!(r, Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1), "round {round}");
+            let ours: Vec<bool> = (0..seen.len()).map(|k| mask[k >> 6] & (1 << (k & 63)) != 0).collect();
+            assert!(ours == seen, "round {round}");
+            let mut filled = p.clone();
+            fill_mask(&mut filled, &mask, r, Rgba::WHITE);
+            for ((after, before), seen) in filled.pixels().iter().zip(p.pixels()).zip(seen) {
+                assert_eq!(*after, if seen { Rgba::WHITE.premul() } else { *before });
+            }
+        }
+    }
+
+    /// Big pictures go through in bands on several threads; small ones don't. Same answer.
+    #[test]
+    fn big_pictures_come_out_like_small_ones() {
+        let mut rnd = Random(3);
+        let (w, h) = (901, 407);
+        let mut p = new_pixmap(w, h);
+        for px in p.pixels_mut() {
+            *px = Rgba::rgb(rnd.below(256) as u8, rnd.below(256) as u8, rnd.below(256) as u8).premul();
+        }
+        let at = |p: &Pixmap, x: u32, y: u32| p.pixel(x, y).unwrap();
+        let (fh, fv) = (flip_h(&p), flip_v(&p));
+        let q = [p.clone(), rotate_quarter(&p, 1), rotate_quarter(&p, 2), rotate_quarter(&p, 3)];
+        let (small, large) = (resize_nearest(&p, 300, 211), resize_nearest(&p, 1900, 1111));
+        for y in 0..h {
+            for x in 0..w {
+                let c = at(&p, x, y);
+                assert_eq!(at(&fh, w - 1 - x, y), c);
+                assert_eq!(at(&fv, x, h - 1 - y), c);
+                assert_eq!(at(&q[1], h - 1 - y, x), c);
+                assert_eq!(at(&q[2], w - 1 - x, h - 1 - y), c);
+                assert_eq!(at(&q[3], y, w - 1 - x), c);
+            }
+        }
+        for out in [small, large] {
+            for (x, y) in [(0, 0), (1, 5), (out.width() - 1, out.height() - 1), (170, 210), (299, 100)] {
+                assert_eq!(at(&out, x, y), at(&p, x * w / out.width(), y * h / out.height()));
+            }
+        }
+    }
+
+    #[test]
+    fn changed_bounds_is_tight() {
+        let big = filled(50, 40, Rgba::WHITE);
+        let a = copy_rect(&big, Rect::new(10, 5, 30, 20));
+        assert_eq!(changed_bounds(&a, &big, 10, 5), None);
+        let mut b = big.clone();
+        for (x, y) in [(17, 9), (33, 12), (20, 21)] {
+            b.pixels_mut()[y * 50 + x] = Rgba::BLACK.premul();
+        }
+        assert_eq!(changed_bounds(&a, &b, 10, 5), Some(Rect::new(7, 4, 17, 13)));
+        // Swapping the area in and out again is lossless.
+        let (mut c, mut patch) = (b.clone(), a.clone());
+        swap_rect(&mut c, &mut patch, 10, 5);
+        assert!(c == big);
+        swap_rect(&mut c, &mut patch, 10, 5);
+        assert!(c == b && patch == a);
+    }
 
     #[test]
     fn flood_fill_region() {
@@ -538,7 +912,7 @@ mod tests {
         assert_eq!(rotate_quarter(&rotate_quarter(&src, 1), 3).data(), src.data());
         assert_eq!(rotate_any(&src, 180.0, true).data(), rotate_quarter(&src, 2).data());
         // Through the clipboard representation (straight RGBA) and back.
-        assert_eq!(from_image(&to_image(&src)).data(), src.data());
+        assert_eq!(from_image(to_image(&src)).data(), src.data());
     }
 
     #[test]

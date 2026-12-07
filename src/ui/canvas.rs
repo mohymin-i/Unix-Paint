@@ -49,6 +49,17 @@ impl Default for CanvasState {
 }
 
 impl CanvasState {
+    /// Give up what is being dragged out but isn't anything yet (Esc): a selection, a text box,
+    /// a new canvas size. False when there was nothing of the kind.
+    pub fn cancel_drag(&mut self) -> bool {
+        if !matches!(self.drag, Some(Drag::Marquee { .. } | Drag::Lasso(_) | Drag::TextCreate { .. } | Drag::CanvasResize)) {
+            return false;
+        }
+        self.drag = Some(Drag::None);
+        self.resize_drag = None;
+        true
+    }
+
     /// Forget any pointer interaction in progress (the document was replaced under it).
     pub fn cancel_interaction(&mut self) {
         self.drag = None;
@@ -117,13 +128,13 @@ fn apply_handle(h: usize, o: (f32, f32, f32, f32), p: (f32, f32)) -> (f32, f32, 
     if matches!(h, 0 | 6 | 7) {
         x0 = p.0;
     }
-    if matches!(h, 2 | 3 | 4) {
+    if matches!(h, 2..=4) {
         x1 = p.0;
     }
-    if matches!(h, 0 | 1 | 2) {
+    if matches!(h, 0..=2) {
         y0 = p.1;
     }
-    if matches!(h, 4 | 5 | 6) {
+    if matches!(h, 4..=6) {
         y1 = p.1;
     }
     (x0, y0, x1, y1)
@@ -155,7 +166,6 @@ pub fn canvas(app: &mut PaintApp, ui: &mut egui::Ui) {
         } else {
             full
         };
-        let mut overlays_changed = false;
 
         // ---- zoom requests (from commands, wheel, magnifier)
         // Ctrl/⌘ + wheel, and trackpad pinch (which arrives without any modifier held).
@@ -207,18 +217,17 @@ pub fn canvas(app: &mut PaintApp, ui: &mut egui::Ui) {
             sa = sa.scroll_offset(s);
         }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view_rect));
-        let out = sa.show_viewport(&mut child, |ui, viewport| {
-            let (content_rect, resp) = ui.allocate_exact_size(content, Sense::hover());
+        let out = sa.show_viewport(&mut child, |ui, _viewport| {
+            let (content_rect, _) = ui.allocate_exact_size(content, Sense::hover());
             let origin = content_rect.min
                 + vec2(((content.x - doc_size.x) / 2.0).max(PAD), ((content.y - doc_size.y) / 2.0).max(PAD));
             app.canvas.origin = origin.round();
-            app.canvas.viewport = egui::Rect::from_min_size(view_rect.min, view_rect.size());
-            let _ = viewport;
+            app.canvas.viewport = view_rect;
             let tl = app.to_doc(view_rect.min);
             app.canvas.visible_origin = (tl.0.max(0.0) as i32, tl.1.max(0.0) as i32);
 
-            overlays_changed |= handle_input(app, ui, &resp, view_rect);
-            draw(app, ui, overlays_changed);
+            handle_input(app, ui, view_rect);
+            draw(app, ui);
         });
         app.canvas.scroll = out.state.clamped_offset();
 
@@ -228,7 +237,50 @@ pub fn canvas(app: &mut PaintApp, ui: &mut egui::Ui) {
     });
 }
 
-fn draw(app: &mut PaintApp, ui: &mut egui::Ui, overlays_changed: bool) {
+/// Length of a marching-ants dash and the gap after it.
+const DASH: f32 = 8.0;
+
+/// The dashes along `pts` that can be seen in `clip`: around a big selection, zoomed in, there
+/// are tens of thousands in all.
+fn dashes(pts: &[Pos2], offset: f32, clip: egui::Rect) -> Vec<[Pos2; 2]> {
+    let clip = clip.expand(1.0);
+    let mut out = Vec::new();
+    // Where in the pattern the edge begins.
+    let mut phase = -offset;
+    for e in pts.windows(2) {
+        let (a, d) = (e[0], e[1] - e[0]);
+        let len = d.length();
+        if len <= 0.0 {
+            continue;
+        }
+        // The stretch of the edge inside `clip`, as distances from its start.
+        let (mut from, mut to) = (0.0f32, len);
+        for (a, d, min, max) in [(a.x, d.x, clip.left(), clip.right()), (a.y, d.y, clip.top(), clip.bottom())] {
+            if d == 0.0 {
+                if a < min || a > max {
+                    to = -1.0;
+                }
+            } else {
+                let (t0, t1) = ((min - a) / d * len, (max - a) / d * len);
+                from = from.max(t0.min(t1));
+                to = to.min(t0.max(t1));
+            }
+        }
+        let at = |t: f32| a + d * (t / len);
+        let mut start = ((from + phase) / DASH).floor() * DASH - phase;
+        while start < to {
+            let (s, e) = (start.max(from), (start + DASH / 2.0).min(to));
+            if s < e {
+                out.push([at(s), at(e)]);
+            }
+            start += DASH;
+        }
+        phase = (phase + len) % DASH;
+    }
+    out
+}
+
+fn draw(app: &mut PaintApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let painter = ui.painter().clone();
     let pal = app.palette;
@@ -245,7 +297,7 @@ fn draw(app: &mut PaintApp, ui: &mut egui::Ui, overlays_changed: bool) {
         let uv = egui::Rect::from_min_max(Pos2::ZERO, pos2(canvas_rect.width() / 16.0, canvas_rect.height() / 16.0));
         painter.image(checker.id(), canvas_rect, uv, Color32::WHITE);
     }
-    app.update_canvas(&ctx, overlays_changed);
+    app.update_canvas(&ctx);
     for (r, tex) in app.canvas_tiles() {
         painter.image(tex, app.rect_to_screen(r), egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
     }
@@ -297,9 +349,9 @@ fn draw(app: &mut PaintApp, ui: &mut egui::Ui, overlays_changed: bool) {
         if closed {
             pts.push(pts[0]);
         }
-        painter.add(Shape::line(pts.clone(), EStroke::new(1.0, Color32::WHITE)));
-        let dash = Shape::dashed_line_with_offset(&pts, EStroke::new(1.0, pal.accent), &[4.0], &[4.0], (t * 12.0) % 8.0);
-        painter.extend(dash);
+        let dashes = dashes(&pts, (t * 12.0) % DASH, painter.clip_rect());
+        painter.add(Shape::line(pts, EStroke::new(1.0, Color32::WHITE)));
+        painter.extend(dashes.into_iter().map(|d| Shape::line_segment(d, EStroke::new(1.0, pal.accent))));
     };
     let draw_handles = |painter: &egui::Painter, r: egui::Rect| {
         for h in handles(r) {
@@ -416,7 +468,7 @@ fn draw(app: &mut PaintApp, ui: &mut egui::Ui, overlays_changed: bool) {
             ants(&painter, vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], true);
         }
         for p in [pos2(r.right(), r.center().y), pos2(r.center().x, r.bottom()), r.right_bottom()] {
-            let hr = egui::Rect::from_center_size(p + vec2(4.0, 4.0) * 0.0, vec2(7.0, 7.0));
+            let hr = egui::Rect::from_center_size(p, vec2(7.0, 7.0));
             painter.rect(hr, 1.5, if pal.dark { pal.panel } else { Color32::WHITE }, EStroke::new(1.0, pal.text_dim), egui::StrokeKind::Middle);
         }
     }
@@ -507,7 +559,7 @@ fn draw_rulers(app: &PaintApp, ui: &mut egui::Ui, full: egui::Rect, view: egui::
 // ------------------------------------------------------------------------------------------------
 // Input
 
-fn handle_input(app: &mut PaintApp, ui: &mut egui::Ui, _resp: &egui::Response, view: egui::Rect) -> bool {
+fn handle_input(app: &mut PaintApp, ui: &mut egui::Ui, view: egui::Rect) {
     let (hover, pressed, released, down, mods, moves, double) = ui.input(|i| {
         let pressed = [egui::PointerButton::Primary, egui::PointerButton::Secondary, egui::PointerButton::Middle]
             .into_iter()
@@ -548,7 +600,6 @@ fn handle_input(app: &mut PaintApp, ui: &mut egui::Ui, _resp: &egui::Response, v
         }
     }
     let space = ui.input(|i| i.key_down(egui::Key::Space)) && app.text.is_none();
-    let mut changed = false;
 
     if let Some(p) = hover {
         if view.contains(p) {
@@ -572,7 +623,6 @@ fn handle_input(app: &mut PaintApp, ui: &mut egui::Ui, _resp: &egui::Response, v
                 app.canvas.last_click = Some((Instant::now(), p));
                 on_press(app, p, b, mods, is_double);
             }
-            changed = true;
         }
     }
 
@@ -589,7 +639,6 @@ fn handle_input(app: &mut PaintApp, ui: &mut egui::Ui, _resp: &egui::Response, v
                 ui.ctx().request_repaint();
             }
         }
-        changed = true;
     }
     if let Some(s) = app.stroke.as_mut() {
         if let Some(r) = s.stroke.finish() {
@@ -600,16 +649,13 @@ fn handle_input(app: &mut PaintApp, ui: &mut egui::Ui, _resp: &egui::Response, v
     // ---- release
     if let Some(b) = released {
         if app.canvas.button == Some(b) {
-            let p = hover.unwrap_or(app.canvas.origin);
-            on_release(app, p, mods);
+            on_release(app);
             app.canvas.button = None;
-            changed = true;
         }
     } else if app.canvas.button.is_some() && !down {
         // Released outside the window.
-        on_release(app, hover.unwrap_or(app.canvas.origin), mods);
+        on_release(app);
         app.canvas.button = None;
-        changed = true;
     }
 
     // ---- cursor icon
@@ -619,7 +665,6 @@ fn handle_input(app: &mut PaintApp, ui: &mut egui::Ui, _resp: &egui::Response, v
             ui.ctx().set_cursor_icon(icon);
         }
     }
-    changed || app.text.is_some() || ui.input(|i| !i.events.is_empty())
 }
 
 /// True when nothing (popup, menu, window) covers the canvas at `p`.
@@ -677,7 +722,6 @@ fn cursor_for(app: &PaintApp, p: Pos2, space: bool) -> CursorIcon {
             let k = app.tool.size_kind(&app.settings).unwrap();
             if app.settings.size(k) * app.zoom >= 6.0 { CursorIcon::None } else { CursorIcon::Crosshair }
         }
-        Tool::Picker | Tool::Fill | Tool::Pencil => CursorIcon::Crosshair,
         _ => CursorIcon::Crosshair,
     }
 }
@@ -756,11 +800,10 @@ fn on_press(app: &mut PaintApp, p: Pos2, b: egui::PointerButton, mods: egui::Mod
             }
         } else {
             let n = if s.kind == ShapeKind::Curve { 4 } else { s.pts.len() };
-            for i in 0..n {
-                if app_to_screen(app.canvas.origin, app.zoom, s.pts[i]).distance(p) <= HANDLE {
-                    app.canvas.drag = Some(Drag::ShapePoint(i));
-                    return;
-                }
+            let near = |&q: &(f32, f32)| app_to_screen(app.canvas.origin, app.zoom, q).distance(p) <= HANDLE;
+            if let Some(i) = s.pts.iter().take(n).position(near) {
+                app.canvas.drag = Some(Drag::ShapePoint(i));
+                return;
             }
         }
         app.commit_shape();
@@ -975,7 +1018,7 @@ fn on_drag(app: &mut PaintApp, p: Pos2, mods: egui::Modifiers) {
                     if matches!(handle, 0 | 6 | 7) { x0 = x1 - 1.0 } else { x1 = x0 + 1.0 }
                 }
                 if y1 - y0 < 1.0 {
-                    if matches!(handle, 0 | 1 | 2) { y0 = y1 - 1.0 } else { y1 = y0 + 1.0 }
+                    if matches!(handle, 0..=2) { y0 = y1 - 1.0 } else { y1 = y0 + 1.0 }
                 }
                 s.dest = Rect::new(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
             }
@@ -1067,7 +1110,7 @@ fn stamp_floating(app: &mut PaintApp) {
         let layer = app.doc.active_pixels_mut();
         match t {
             Some(t) => layer.draw_pixmap(0, 0, px.as_ref(), &tiny_skia::PixmapPaint::default(), t, None),
-            None => raster::draw_over(layer, &px, dest.x, dest.y, 1.0),
+            None => raster::draw_over(layer, &px, dest.x, dest.y),
         }
         // The copy lands under the floating selection; when that is drawn as its own texture
         // the canvas must be refreshed or the copy only shows up once something else repaints.
@@ -1075,23 +1118,15 @@ fn stamp_floating(app: &mut PaintApp) {
     }
 }
 
-fn on_release(app: &mut PaintApp, p: Pos2, _mods: egui::Modifiers) {
-    let d = app.to_doc(p);
+fn on_release(app: &mut PaintApp) {
     if let Some(mut s) = app.stroke.take() {
         s.stroke.finish();
         let r = s.stroke.bbox;
-        let paint = tiny_skia::PixmapPaint {
-            opacity: s.stroke.opacity,
-            blend_mode: if s.stroke.is_eraser() { tiny_skia::BlendMode::DestinationOut } else { tiny_skia::BlendMode::SourceOver },
-            ..Default::default()
-        };
         let label = app.tool.name(&app.settings);
         if !r.is_empty() {
             // Only the touched rectangle is blended (and saved for undo), not the whole canvas.
-            let ink = raster::copy_rect(&s.stroke.out, r);
-            app.history.edit_rect(&mut app.doc, &label, r, |layer| {
-                layer.draw_pixmap(r.x, r.y, ink.as_ref(), &paint, tiny_skia::Transform::identity(), None);
-            });
+            let ink = raster::Ink { src: &s.stroke.out, x: 0, y: 0, opacity: s.stroke.opacity, erase: s.stroke.is_eraser() };
+            app.history.edit_rect(&mut app.doc, &label, r, |layer| ink.blend(layer, r));
         }
         app.stroke_buffers = Some(s.stroke.into_buffers());
         app.invalidate(r);
@@ -1173,5 +1208,26 @@ fn on_release(app: &mut PaintApp, p: Pos2, _mods: egui::Modifiers) {
         }
         _ => {}
     }
-    let _ = d;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_visible_dashes_are_made() {
+        let r = egui::Rect::from_min_max(pos2(-50_000.0, 10.0), pos2(70_000.0, 90_000.0));
+        let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+        let view = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
+        let d = dashes(&pts, 3.0, view);
+        assert!((100..=102).contains(&d.len()), "{}", d.len());
+        assert!(d.iter().flatten().all(|p| p.y == 10.0 && view.expand(1.5).contains(*p)));
+        // Half of any outline in view is dashes, whatever the offset and corners.
+        let r = egui::Rect::from_min_max(pos2(13.0, 17.0), pos2(413.0, 317.0));
+        let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+        for offset in [0.0, 1.0, 5.5, 7.9] {
+            let total: f32 = dashes(&pts, offset, view).iter().map(|[a, b]| a.distance(*b)).sum();
+            assert!((total - 700.0).abs() < 8.0, "{total}");
+        }
+    }
 }

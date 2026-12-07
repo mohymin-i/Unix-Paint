@@ -32,8 +32,12 @@ pub struct PendingShape {
     cache: Option<Rendered>,
 }
 
+/// Everything a shape's looks depend on.
+#[derive(Clone, PartialEq)]
+pub struct ShapeKey(Vec<(f32, f32)>, ShapeParams, bool, u8);
+
 struct Rendered {
-    key: (Vec<(f32, f32)>, ShapeParams, bool, u8),
+    key: ShapeKey,
     origin: (i32, i32),
     fill: Option<Stroke>,
     outline: Option<Stroke>,
@@ -132,8 +136,12 @@ impl PendingShape {
         }
     }
 
+    pub fn key(&self) -> ShapeKey {
+        ShapeKey(self.pts.clone(), self.params.clone(), self.closed, self.stage)
+    }
+
     fn render(&mut self, doc_w: u32, doc_h: u32) {
-        let key = (self.pts.clone(), self.params.clone(), self.closed, self.stage);
+        let key = self.key();
         if self.cache.as_ref().is_some_and(|c| c.key == key) {
             return;
         }
@@ -191,7 +199,7 @@ impl PendingShape {
         self.render(w, h);
         let c = self.cache.as_ref().unwrap();
         for s in [&c.fill, &c.outline].into_iter().flatten() {
-            raster::draw_over(layer, &s.out, c.origin.0, c.origin.1, 1.0);
+            raster::draw_over(layer, &s.out, c.origin.0, c.origin.1);
         }
         self.bounds()
     }

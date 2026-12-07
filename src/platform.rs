@@ -167,11 +167,11 @@ fn compose_for_screen(p: &Pixmap, mode: WallpaperMode, w: u32, h: u32) -> Pixmap
         WallpaperMode::Tile => {
             for y in (0..h as i32).step_by(ph as usize) {
                 for x in (0..w as i32).step_by(pw as usize) {
-                    crate::raster::draw_over(&mut out, p, x, y, 1.0);
+                    crate::raster::draw_over(&mut out, p, x, y);
                 }
             }
         }
-        _ => crate::raster::draw_over(&mut out, p, (w as i32 - pw) / 2, (h as i32 - ph) / 2, 1.0),
+        _ => crate::raster::draw_over(&mut out, p, (w as i32 - pw) / 2, (h as i32 - ph) / 2),
     }
     out
 }

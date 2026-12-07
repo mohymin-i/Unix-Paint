@@ -426,6 +426,11 @@ impl TextBox {
         self.set_caret(p, extend);
     }
 
+    /// Everything the rendered box depends on: when it is unchanged, `render` reuses its pixmap.
+    pub fn key(&self, style: &TextStyle, color: Rgba, background: Option<Rgba>, dpi: f32, smooth: bool) -> RenderKey {
+        RenderKey { text: self.text.clone(), style: style.clone(), color, background, size: (self.w, self.h), dpi, smooth }
+    }
+
     /// Render text (and optional background fill) into a box-sized pixmap. Without `smooth`,
     /// glyph edges are hard (each pixel fully inked or not), like classic Paint's text.
     pub fn render(
@@ -437,10 +442,12 @@ impl TextBox {
         dpi: f32,
         smooth: bool,
     ) -> &Pixmap {
-        let key = RenderKey { text: self.text.clone(), style: style.clone(), color, background, width: self.w, smooth };
-        let key_ok = matches!(&self.rendered, Some((k, p)) if *k == key && p.height() == self.h.ceil() as u32);
-        if !key_ok {
+        let key = self.key(style, color, background, dpi, smooth);
+        if self.rendered.as_ref().is_none_or(|(k, _)| *k != key) {
             self.layout(eng, style, dpi);
+            // Laying out can grow the box to fit the text: keyed by the size it has now, the
+            // next frame finds this pixmap instead of rendering it again.
+            let key = self.key(style, color, background, dpi, smooth);
             let (w, h) = (self.w.ceil().max(1.0) as u32, self.h.ceil().max(1.0) as u32);
             let mut p = raster::new_pixmap(w, h);
             if let Some(bg) = background {
@@ -479,12 +486,13 @@ impl TextBox {
 
 /// What a text box rendering depends on.
 #[derive(Clone, PartialEq)]
-struct RenderKey {
+pub struct RenderKey {
     text: String,
     style: TextStyle,
     color: Rgba,
     background: Option<Rgba>,
-    width: f32,
+    size: (f32, f32),
+    dpi: f32,
     smooth: bool,
 }
 
@@ -630,5 +638,22 @@ mod tests {
         let p = t.render(&mut eng, &style, Rgba::BLACK, None, 96.0, false);
         assert!(p.pixels().iter().any(|c| c.alpha() == 255));
         assert!(p.pixels().iter().all(|c| c.alpha() == 0 || c.alpha() == 255));
+    }
+
+    /// A box too short for its text grows while rendering; the next frame reuses the pixmap.
+    #[test]
+    fn a_box_that_grows_renders_once() {
+        let mut eng = TextEngine::new();
+        if eng.families.is_empty() {
+            return;
+        }
+        let mut t = TextBox::new(0.0, 0.0, 200.0, 4.0);
+        t.insert("Tall\ntext");
+        let style = TextStyle { size_pt: 24.0, ..Default::default() };
+        let first = t.render(&mut eng, &style, Rgba::BLACK, None, 96.0, false).height();
+        assert!(t.h > 4.0, "the box grew to fit");
+        assert_eq!(first, t.h.ceil() as u32);
+        let key = t.key(&style, Rgba::BLACK, None, 96.0, false);
+        assert!(t.rendered.as_ref().is_some_and(|(k, _)| *k == key), "cached under the size it has now");
     }
 }

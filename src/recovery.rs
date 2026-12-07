@@ -8,8 +8,7 @@ use crate::doc::Document;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often unsaved work is copied.
@@ -79,8 +78,8 @@ pub struct Recovery {
     _lock: File,
     last_generation: u64,
     last_write: Instant,
-    /// A copy is being written on a worker thread.
-    writing: Arc<AtomicBool>,
+    /// The worker thread writing a copy, while one is being written.
+    writer: Option<JoinHandle<()>>,
 }
 
 impl Recovery {
@@ -100,7 +99,7 @@ impl Recovery {
             _lock: lock,
             last_generation: u64::MAX,
             last_write: Instant::now(),
-            writing: Arc::new(AtomicBool::new(false)),
+            writer: None,
         })
     }
 
@@ -114,34 +113,46 @@ impl Recovery {
 
     /// Call every frame. Copies the picture in the background when it has unsaved changes that
     /// haven't been copied yet and the interval has passed; removes the copy once there are no
-    /// unsaved changes. `generation` changes with every edit.
-    pub fn tick(&mut self, doc: &Document, generation: u64, unsaved: bool) {
+    /// unsaved changes. `generation` changes with every edit. Returns how long to wait before
+    /// calling again even if nothing happens, when there are changes still to be copied.
+    pub fn tick(&mut self, doc: &Document, generation: u64, unsaved: bool) -> Option<Duration> {
         if !unsaved {
             if self.last_generation != u64::MAX {
                 self.clear();
             }
-            return;
+            return None;
         }
-        if generation == self.last_generation || self.last_write.elapsed() < INTERVAL || self.writing.load(Ordering::SeqCst) {
-            return;
+        if generation == self.last_generation {
+            return None;
         }
+        let wait = INTERVAL.saturating_sub(self.last_write.elapsed());
+        if !wait.is_zero() {
+            return Some(wait);
+        }
+        self.wait_for_writer();
         self.last_generation = generation;
         self.last_write = Instant::now();
-        self.writing.store(true, Ordering::SeqCst);
         // Layers are shared, not copied; the worker only reads them.
-        let doc = doc.clone();
-        let (project, writing) = (self.project.clone(), self.writing.clone());
-        std::thread::spawn(move || {
+        let (doc, project) = (doc.clone(), self.project.clone());
+        self.writer = Some(std::thread::spawn(move || {
             if let Err(e) = write(&doc, &project) {
                 log::warn!("couldn't write the recovery copy: {e:#}");
             }
-            writing.store(false, Ordering::SeqCst);
-        });
+        }));
+        None
+    }
+
+    /// Otherwise a copy still being written would turn up after it was cleared.
+    fn wait_for_writer(&mut self) {
+        if let Some(w) = self.writer.take() {
+            let _ = w.join();
+        }
     }
 
     /// Write the copy right away, on this thread (when the app is about to crash, or to secure
     /// a picture just recovered).
     pub fn write_now(&mut self, doc: &Document, generation: u64) {
+        self.wait_for_writer();
         match write(doc, &self.project) {
             Ok(()) => {
                 self.last_generation = generation;
@@ -153,6 +164,7 @@ impl Recovery {
 
     /// Remove this window's copy (the picture was saved, discarded or closed normally).
     pub fn clear(&mut self) {
+        self.wait_for_writer();
         self.last_generation = u64::MAX;
         let _ = std::fs::remove_file(&self.project);
         let _ = std::fs::remove_file(self.project.with_extension("json"));
@@ -166,7 +178,7 @@ impl Recovery {
 }
 
 fn write(doc: &Document, project: &Path) -> anyhow::Result<()> {
-    crate::io::save_project(doc, project)?;
+    crate::io::save_project_quickly(doc, project)?;
     let meta = serde_json::to_vec(&Recovery::meta(doc))?;
     let json = project.with_extension("json");
     let tmp = project.with_extension("json.tmp");
@@ -242,6 +254,30 @@ mod tests {
         r.write_now(&Document::new(4, 4), 1);
         r.finish();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsaved_changes_are_copied_after_the_interval() {
+        let dir = std::env::temp_dir().join(format!("unix-paint-tick-{}", std::process::id()));
+        let mut r = Recovery::start_in(&dir).unwrap();
+        let doc = Document::new(40, 30);
+        assert_eq!(r.tick(&doc, 0, false), None, "nothing unsaved, nothing to wait for");
+        // Ask to be called again, in case nothing else happens until then.
+        let wait = r.tick(&doc, 1, true).expect("a change waiting to be copied");
+        assert!(wait <= INTERVAL && wait > INTERVAL - Duration::from_secs(5));
+        assert!(!r.project.exists());
+        r.last_write = Instant::now().checked_sub(INTERVAL).unwrap();
+        assert_eq!(r.tick(&doc, 1, true), None);
+        // Saved while the copy is still being written: it must not turn up afterwards.
+        assert_eq!(r.tick(&doc, 1, false), None);
+        assert!(!r.project.exists() && !r.project.with_extension("json").exists());
+        r.last_write = Instant::now().checked_sub(INTERVAL).unwrap();
+        r.tick(&doc, 2, true);
+        r.wait_for_writer();
+        assert_eq!(crate::io::load(&r.project).unwrap().width, 40);
+        assert_eq!(r.tick(&doc, 2, true), None, "already copied");
+        r.finish();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

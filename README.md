@@ -24,7 +24,7 @@ bitmaps are not used.
 | **View** | Zoom 1–3200% (Ctrl+wheel zooms at the pointer), fit to window, rulers, gridlines (pixel grid at ≥400%), status bar, thumbnail window, full screen, light/dark/system theme |
 | **Canvas** | Drag the canvas edges to resize. Pan with Space+drag or the middle mouse button |
 | **Files** | Open PNG, JPEG, BMP, GIF, TIFF, WEBP, ICO, TGA, PNM, QOI and SVG; HEIC and AVIF through the system (macOS ImageIO; on Linux `heif-convert`, `avifdec` or ImageMagick). Save as PNG, JPEG (quality asked in Save as), BMP, GIF, TIFF, WEBP, ICO or a layered `.paint` project. Resolution (DPI) is read from and written to PNG, JPEG and BMP. Before saving in a format that loses something (layers, transparency, colours, size) a dialog says what and offers a Paint project instead. Import a picture onto the canvas, recent files, drag and drop (Ctrl+drop pastes), unsaved-changes prompt. Several files open in a window each; File → New window. Saving edits to a picture you opened writes a copy next to it (“photo (edited).jpg”) and leaves the original alone; a dialog before the first save lets you replace the original instead or stop asking, and both choices live in **File → Settings** |
-| **Edit** | Undo/redo (50 levels, like Paint), cut/copy/paste through the system clipboard, clear image. Paste accepts PNG, JPEG, GIF, BMP, WebP and TIFF data, anything else macOS can display, and picture files copied in Finder or a file manager; on Linux, formats other than PNG need `wl-paste` (Wayland) or `xclip` (X11). Copy offers PNG (plus TIFF on macOS). A pasted picture can be resized with its handles (Shift keeps proportions) and is resampled smoothly when you let go; pasting a picture larger than the canvas grows the canvas |
+| **Edit** | Undo/redo (50 levels, like Paint), cut/copy/paste through the system clipboard, clear image. Paste accepts PNG, JPEG, GIF, BMP, WebP and TIFF data, anything else macOS can display, and picture files copied in Finder or a file manager; on Linux, formats other than PNG need `wl-paste` (Wayland) or `xclip` (X11). Copy offers PNG (plus TIFF on macOS). A pasted picture can be resized with its handles (Shift keeps proportions), staying crisp unless Settings → Smooth resizing and rotation is on, which resamples it smoothly when you let go; pasting a picture larger than the canvas grows the canvas |
 | **System** | Print through CUPS (`lp`): printer, copies, paper size, orientation, fit-to-page or scale, margins, centring, live preview, and a Page setup dialog that is remembered; `unix-paint /p FILE` and `/pt FILE PRINTER` print without opening a window. Set as desktop background (fill/tile/centre) on GNOME, KDE Plasma, Cinnamon, MATE, XFCE, feh and macOS (no permission prompt). Image properties: size in px/in/cm, DPI, black-and-white mode, transparency |
 | **Safety** | Unsaved work is copied aside every minute (and when the app crashes); after a crash Paint offers to restore it. Saves are atomic |
 | **Accessibility** | Every control is named for screen readers, and commands are announced (Copied, Pasted, Undo …). Customisable quick-access toolbar |
@@ -41,7 +41,8 @@ edges and smooth resizing if you prefer them; the Resize dialog also has its own
 **File → Settings → Keyboard shortcuts…** lists every command: click *Set* (or *Change*) and press
 the keys, or untick a shortcut to switch it off. A few keys always work and aren't shortcuts: typing
 and caret keys in a text box, Esc (cancel, deselect, leave full screen), the arrow keys to nudge a
-selection, and copy/paste inside text fields.
+selection, and copy/paste inside text fields. On macOS, Esc opens Save as when there is nothing to
+finish, cancel or close; **File → Settings → Esc opens Save as** switches that on or off, on Linux too.
 
 **On Linux** there are none until you choose them; *Use Paint's usual keys* fills in classic Paint's
 set to adjust from.
@@ -112,10 +113,16 @@ small wrapper that runs `zig cc -target x86_64-linux-gnu.2.35 "$@"`.
 ## Testing
 
 ```sh
-cargo test                                   # unit tests: raster ops, brushes, shapes, history, I/O, text, keymap, recovery
-cargo test --release bench_ -- --ignored --nocapture          # timing of an edit on an 8000x8000 picture
+cargo test                                   # unit tests, plus the whole app driven frame by frame without a window
+PAINT_MONKEY=400 cargo test --release random_use              # 400 more rounds of random use
+cargo test --release bench -- --ignored --nocapture --test-threads 1   # timings on big pictures
 ./target/release/unix-paint --script tests/scripts/tour.txt   # drive the real UI
 ```
+
+`src/app_tests.rs` feeds real input events to the app headless and checks what it would put on
+screen: after every step of the random-use test the canvas must match a complete redraw, and
+undoing then redoing everything must lead back to the same picture. The benchmarks time image
+operations, opening and saving, brush strokes and frames on pictures up to 8000×8000.
 
 `--script` replays pointer, keyboard and command input through the real UI and can take
 screenshots and save files along the way. The command language is documented in
@@ -127,6 +134,7 @@ to test crash recovery (`cmd panic`, then `cmd restore` in the next run).
 ```
 src/
   app.rs          application state, commands, texture compositing
+  app_tests.rs    the app driven headless: UI behaviour tests, random use, benchmarks
   doc.rs          document: layers over a background, compositing
   history.rs      undo/redo (changed-rectangle patches + whole-document snapshots)
   brush.rs        stroke engine: pencil, 9 brushes, eraser, textured shape media
@@ -134,7 +142,7 @@ src/
   shape_edit.rs   editable pending shapes
   selection.rs    rectangle/free-form/inverted selections, floating content
   text.rs         text box editing and rendering
-  raster.rs       flood fill, flip/rotate/resize/skew, invert, conversions
+  raster.rs       blending, flood fill, flip/rotate/resize/skew, invert, conversions (big pictures on several threads)
   io.rs           image formats, .paint projects, clipboard
   keymap.rs       keyboard shortcuts and the standard Mac keys
   recovery.rs     autosave and crash recovery

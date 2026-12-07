@@ -198,7 +198,7 @@ impl Selection {
         let p = keyed.unwrap_or(content);
         let layer = doc.active_pixels_mut();
         if identity {
-            raster::draw_over(layer, &p, dest.x, dest.y, 1.0);
+            raster::draw_over(layer, &p, dest.x, dest.y);
         } else {
             layer.draw_pixmap(
                 0,
@@ -297,41 +297,30 @@ pub fn apply_mask(p: &mut Pixmap, m: &Mask) {
 /// The `w` x `h` part of `m` starting at (`x`, `y`); areas outside `m` are unselected.
 pub fn sub_mask(m: &Mask, x: i32, y: i32, w: i32, h: i32) -> Option<Mask> {
     let mut out = Mask::new(w.max(1) as u32, h.max(1) as u32)?;
-    let (mw, mh) = (m.width() as i32, m.height() as i32);
-    let src = m.data();
-    let dst = out.data_mut();
-    for yy in 0..h {
-        let sy = y + yy;
-        if sy < 0 || sy >= mh {
-            continue;
-        }
-        for xx in 0..w {
-            let sx = x + xx;
-            if sx >= 0 && sx < mw {
-                dst[(yy * w + xx) as usize] = src[(sy * mw + sx) as usize];
-            }
-        }
+    let r = Rect::new(x, y, w, h).clamp_to(m.width(), m.height());
+    let (mw, ow) = (m.width() as usize, out.width() as usize);
+    let (src, dst) = (m.data(), out.data_mut());
+    for yy in r.y..r.bottom() {
+        let from = yy as usize * mw + r.x as usize;
+        let to = (yy - y) as usize * ow + (r.x - x) as usize;
+        dst[to..to + r.w as usize].copy_from_slice(&src[from..from + r.w as usize]);
     }
     Some(out)
 }
 
 /// Make the (masked) region transparent.
 pub fn clear_region(p: &mut Pixmap, r: Rect, mask: Option<&Mask>) {
-    let w = p.width() as i32;
-    let bounds = raster::full_rect(p);
-    let px = p.pixels_mut();
-    for y in 0..r.h {
-        for x in 0..r.w {
-            let (gx, gy) = (r.x + x, r.y + y);
-            if !bounds.contains(gx, gy) {
-                continue;
+    let Some(m) = mask else { return raster::clear_rect(p, r) };
+    let w = p.width() as usize;
+    let inside = r.clamp_to(p.width(), p.height());
+    let (px, m, n) = (p.pixels_mut(), m.data(), inside.w as usize);
+    for y in inside.y..inside.bottom() {
+        let at = y as usize * w + inside.x as usize;
+        let from = (y - r.y) as usize * r.w as usize + (inside.x - r.x) as usize;
+        for (px, &a) in px[at..at + n].iter_mut().zip(&m[from..from + n]) {
+            if a >= 128 {
+                *px = tiny_skia::PremultipliedColorU8::TRANSPARENT;
             }
-            if let Some(m) = mask {
-                if m.data()[(y * r.w + x) as usize] < 128 {
-                    continue;
-                }
-            }
-            px[(gy * w + gx) as usize] = tiny_skia::PremultipliedColorU8::TRANSPARENT;
         }
     }
 }

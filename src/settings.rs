@@ -103,6 +103,9 @@ pub struct Settings {
     pub shortcuts: crate::keymap::Keymap,
     /// The standard Mac keys have been filled in once (macOS only; see `add_mac_keys`).
     pub mac_keys_added: bool,
+    /// Esc opens "Save as" when there is nothing to finish, cancel or close. On by default on
+    /// macOS only: on Linux no key runs a command until the user asks for it.
+    pub esc_saves: bool,
     /// Commands shown in the quick-access toolbar next to the menus (action ids).
     pub quick_access: Vec<String>,
     /// The settings as this window last read or wrote them, so saving only overwrites what this
@@ -196,6 +199,7 @@ impl Default for Settings {
             page: PageSetup::default(),
             shortcuts: crate::keymap::Keymap::new(),
             mac_keys_added: false,
+            esc_saves: cfg!(target_os = "macos"),
             quick_access: vec!["save".into(), "undo".into(), "redo".into()],
             base: None,
         }
@@ -337,7 +341,7 @@ impl Settings {
     }
 
     pub fn opacity(&self, k: BrushKind) -> f32 {
-        self.opacities.get(&key(k)).copied().unwrap_or(k.default_opacity()).clamp(0.01, 1.0)
+        self.opacities.get(&key(k)).copied().unwrap_or(1.0).clamp(0.01, 1.0)
     }
 
     pub fn set_opacity(&mut self, k: BrushKind, v: f32) {

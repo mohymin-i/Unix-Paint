@@ -1,10 +1,10 @@
 //! Document model: a stack of layers over an optional solid background, as in Windows 11 Paint.
 
 use crate::color::Rgba;
-use crate::raster::{self, Rect};
+use crate::raster::{self, Ink, Px, Rect};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tiny_skia::{BlendMode, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{BlendMode, Pixmap, PixmapMut, PixmapPaint, Transform};
 
 pub const DEFAULT_WIDTH: u32 = 1152;
 pub const DEFAULT_HEIGHT: u32 = 648;
@@ -163,32 +163,44 @@ impl Document {
 
     /// Composite `rect` of the document into a new pixmap of the rect's size.
     pub fn composite(&self, rect: Rect, overlays: &[Overlay]) -> Pixmap {
-        let mut out = raster::new_pixmap(rect.w.max(1) as u32, rect.h.max(1) as u32);
-        if self.background_visible {
-            out.fill(self.background.to_skia());
-        }
-        for (i, layer) in self.layers.iter().enumerate() {
-            if !layer.visible {
-                continue;
-            }
-            let erasers: Vec<&Overlay> =
-                if i == self.active { overlays.iter().filter(|o| o.erase).collect() } else { vec![] };
-            if erasers.is_empty() {
-                raster::draw_over(&mut out, &layer.pixels, -rect.x, -rect.y, 1.0);
-            } else {
-                let mut tmp = raster::copy_rect(&layer.pixels, rect);
-                for o in erasers {
-                    draw_overlay(&mut tmp, o, rect, BlendMode::DestinationOut);
-                }
-                raster::draw_over(&mut out, &tmp, 0, 0, 1.0);
-            }
-            if i == self.active {
-                for o in overlays.iter().filter(|o| !o.erase) {
-                    draw_overlay(&mut out, o, rect, BlendMode::SourceOver);
-                }
-            }
-        }
+        let rect = Rect::new(rect.x, rect.y, rect.w.max(1), rect.h.max(1));
+        let mut out = raster::new_pixmap(rect.w as u32, rect.h as u32);
+        self.composite_into(out.pixels_mut(), rect, overlays);
         out
+    }
+
+    /// Composite `rect` of the document over whatever `out` holds (`rect.w * rect.h` pixels).
+    pub fn composite_into(&self, out: &mut [Px], rect: Rect, overlays: &[Overlay]) {
+        let w = rect.w as usize;
+        let part = |y: usize, band: &mut [Px]| {
+            self.composite_part(band, Rect::new(rect.x, rect.y + y as i32, rect.w, (band.len() / w) as i32), overlays);
+        };
+        if overlays.iter().any(|o| o.transform.is_some()) {
+            // In one piece, so a stretched selection is sampled just as `Selection::commit` does.
+            part(0, out);
+        } else {
+            raster::bands(out, w, part);
+        }
+    }
+
+    fn composite_part(&self, out: &mut [Px], rect: Rect, overlays: &[Overlay]) {
+        out.fill(if self.background_visible { self.background.to_skia().premultiply().to_color_u8() } else { Px::TRANSPARENT });
+        for (i, layer) in self.layers.iter().enumerate().filter(|(_, l)| l.visible) {
+            let overlays = if i == self.active { overlays } else { &[] };
+            if overlays.iter().any(|o| o.erase) {
+                // Cut the eraser's marks out of this layer only, not what lies below.
+                let mut cut = raster::copy_rect(&layer.pixels, rect);
+                for o in overlays.iter().filter(|o| o.erase) {
+                    draw_overlay(cut.pixels_mut(), o, rect);
+                }
+                Ink { src: &cut, x: rect.x, y: rect.y, opacity: 1.0, erase: false }.blend_into(out, rect, rect);
+            } else {
+                Ink { src: &layer.pixels, x: 0, y: 0, opacity: 1.0, erase: false }.blend_into(out, rect, rect);
+            }
+            for o in overlays.iter().filter(|o| !o.erase) {
+                draw_overlay(out, o, rect);
+            }
+        }
     }
 
     /// A small preview of the flattened picture, `tw` x `th`, sampled straight from the layers
@@ -267,25 +279,26 @@ impl Document {
         }
         let top = self.layers.remove(idx);
         if top.visible {
-            raster::draw_over(self.layers[idx - 1].pixels_mut(), &top.pixels, 0, 0, 1.0);
+            raster::draw_over(self.layers[idx - 1].pixels_mut(), &top.pixels, 0, 0);
         }
         self.active = idx - 1;
     }
 }
 
-fn draw_overlay(dst: &mut Pixmap, o: &Overlay, rect: Rect, mode: BlendMode) {
+/// Draw `o` onto `out`, which holds the pixels of `rect` of the document.
+fn draw_overlay(out: &mut [Px], o: &Overlay, rect: Rect) {
+    let Some(t) = o.transform else {
+        Ink { src: o.pixmap, x: o.x, y: o.y, opacity: o.opacity, erase: o.erase }.blend_into(out, rect, rect);
+        return;
+    };
     let paint = PixmapPaint {
         opacity: o.opacity,
-        blend_mode: mode,
+        blend_mode: if o.erase { BlendMode::DestinationOut } else { BlendMode::SourceOver },
         // Nearest, like `Selection::commit`, so a resized selection previews exactly as it lands.
         quality: tiny_skia::FilterQuality::Nearest,
     };
-    match o.transform {
-        Some(t) => {
-            let t = t.post_translate(-rect.x as f32, -rect.y as f32);
-            dst.draw_pixmap(0, 0, o.pixmap.as_ref(), &paint, t, None);
-        }
-        None => dst.draw_pixmap(o.x - rect.x, o.y - rect.y, o.pixmap.as_ref(), &paint, Transform::identity(), None),
+    if let Some(mut out) = PixmapMut::from_bytes(bytemuck::cast_slice_mut(out), rect.w as u32, rect.h as u32) {
+        out.draw_pixmap(0, 0, o.pixmap.as_ref(), &paint, t.post_translate(-rect.x as f32, -rect.y as f32), None);
     }
 }
 
