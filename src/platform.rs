@@ -137,11 +137,11 @@ pub fn list_printers() -> Vec<String> {
     // Put the default destination first.
     if let Ok(d) = Command::new("lpstat").arg("-d").output() {
         let s = String::from_utf8_lossy(&d.stdout);
-        if let Some(def) = s.split(':').nth(1).map(|x| x.trim().to_string()) {
-            if let Some(i) = v.iter().position(|p| *p == def) {
-                let p = v.remove(i);
-                v.insert(0, p);
-            }
+        if let Some(def) = s.split(':').nth(1).map(|x| x.trim().to_string())
+            && let Some(i) = v.iter().position(|p| *p == def)
+        {
+            let p = v.remove(i);
+            v.insert(0, p);
         }
     }
     v

@@ -371,10 +371,10 @@ pub fn clipboard_get_image() -> Result<Option<Pixmap>> {
         }
         Err(e) => {
             // A copied file path is also accepted (file managers put URIs on the clipboard).
-            if let Ok(text) = clipboard_get_text() {
-                if let Some(path) = path_from_clipboard_text(&text).filter(|p| p.is_file()) {
-                    return load_pixmap(&path).map(Some);
-                }
+            if let Ok(text) = clipboard_get_text()
+                && let Some(path) = path_from_clipboard_text(&text).filter(|p| p.is_file())
+            {
+                return load_pixmap(&path).map(Some);
             }
             match (local(), e.downcast_ref::<arboard::Error>()) {
                 (Some(p), _) => Ok(Some(p)),
