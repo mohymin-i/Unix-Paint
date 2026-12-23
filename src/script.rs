@@ -64,9 +64,9 @@ fn parse_key(s: &str) -> Option<(Modifiers, Key)> {
     let mut key = None;
     for part in s.split('+') {
         match part.to_lowercase().as_str() {
-            "ctrl" | "cmd" => m = m | Modifiers::COMMAND,
-            "shift" => m = m | Modifiers::SHIFT,
-            "alt" => m = m | Modifiers::ALT,
+            "ctrl" | "cmd" => m |= Modifiers::COMMAND,
+            "shift" => m |= Modifiers::SHIFT,
+            "alt" => m |= Modifiers::ALT,
             other => key = Key::from_name(other).or_else(|| Key::from_name(&other.to_uppercase())).or_else(|| Key::from_name(part)),
         }
     }
