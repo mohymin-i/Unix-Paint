@@ -310,13 +310,13 @@ impl PaintApp {
 
     /// Lift the current selection off the canvas (starting an undoable move).
     pub fn lift_selection(&mut self) {
-        if let Some(s) = self.selection.as_mut() {
-            if !s.is_lifted() {
-                self.history.begin_selection(&self.doc);
-                s.lift(&mut self.doc);
-                let r = s.src;
-                self.invalidate(r);
-            }
+        if let Some(s) = self.selection.as_mut()
+            && !s.is_lifted()
+        {
+            self.history.begin_selection(&self.doc);
+            s.lift(&mut self.doc);
+            let r = s.src;
+            self.invalidate(r);
         }
     }
 
@@ -497,12 +497,12 @@ impl PaintApp {
             }
             return;
         }
-        if let Some(s) = self.selection.take() {
-            if s.is_lifted() {
-                // Put the pixels back by finishing the patch, then undo it.
-                self.selection = Some(s);
-                self.commit_selection();
-            }
+        if let Some(s) = self.selection.take()
+            && s.is_lifted()
+        {
+            // Put the pixels back by finishing the patch, then undo it.
+            self.selection = Some(s);
+            self.commit_selection();
         }
         let before = (self.doc.width, self.doc.height);
         if self.history.undo(&mut self.doc).is_some() {
@@ -675,10 +675,11 @@ impl PaintApp {
         self.history.doc_edit(&mut self.doc, "Crop", |d| {
             d.transform_all(|p| {
                 let mut c = raster::copy_rect(p, r);
-                if let Some(m) = &mask {
-                    if m.width() == r.w as u32 && m.height() == r.h as u32 {
-                        crate::selection::apply_mask(&mut c, m);
-                    }
+                if let Some(m) = &mask
+                    && m.width() == r.w as u32
+                    && m.height() == r.h as u32
+                {
+                    crate::selection::apply_mask(&mut c, m);
                 }
                 c
             });
@@ -920,10 +921,11 @@ impl PaintApp {
         if let Some(s) = &self.shape {
             r = r.union(&s.bounds());
         }
-        if let Some(s) = &self.selection {
-            if s.is_lifted() && !self.selection_drawn_separately() {
-                r = r.union(&s.dest.union(&s.src).inflate(1));
-            }
+        if let Some(s) = &self.selection
+            && s.is_lifted()
+            && !self.selection_drawn_separately()
+        {
+            r = r.union(&s.dest.union(&s.src).inflate(1));
         }
         if let Some(t) = &self.text {
             r = r.union(&Rect::new(t.x as i32 - 1, t.y as i32 - 1, t.w as i32 + 3, t.h as i32 + 3));
@@ -985,10 +987,10 @@ impl PaintApp {
             if let Some(sh) = self.shape.as_mut() {
                 ovs.extend(sh.overlays(dw, dh));
             }
-            if let Some(sel) = self.selection.as_ref().filter(|_| !separate) {
-                if let Some(o) = sel.overlay(key) {
-                    ovs.push(o);
-                }
+            if let Some(sel) = self.selection.as_ref().filter(|_| !separate)
+                && let Some(o) = sel.overlay(key)
+            {
+                ovs.push(o);
             }
             if let Some(t) = self.text.as_mut() {
                 let bg = self.settings.text.fill_background.then_some(self.settings.secondary);
@@ -1109,12 +1111,11 @@ impl eframe::App for PaintApp {
             self.set_theme(ctx, t);
         }
         // Follow the desktop's light/dark switch while "Use system setting" is selected.
-        if self.settings.theme == ThemePref::System {
-            if let Some(t) = ctx.system_theme() {
-                if (t == egui::Theme::Dark) != self.palette.dark {
-                    self.set_theme(ctx, ThemePref::System);
-                }
-            }
+        if self.settings.theme == ThemePref::System
+            && let Some(t) = ctx.system_theme()
+            && (t == egui::Theme::Dark) != self.palette.dark
+        {
+            self.set_theme(ctx, ThemePref::System);
         }
         if self.script.as_ref().is_some_and(|s| s.finished) {
             self.allow_close = true;
