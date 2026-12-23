@@ -45,7 +45,9 @@ fn main() -> eframe::Result {
             // Hidden: write the generated app icon (used by packaging scripts).
             "--export-icon" => {
                 let p = PathBuf::from(args.next().unwrap_or_else(|| "unix-paint.png".into()));
-                let icon = app_icon_sized(256);
+                // An optional pixel size, so packaging can render each icon size sharply.
+                let size = args.next().and_then(|s| s.parse().ok()).filter(|&n| (16..=2048).contains(&n)).unwrap_or(256);
+                let icon = app_icon_sized(size);
                 let img = image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba).expect("icon");
                 if let Err(e) = img.save(&p) {
                     eprintln!("{e}");

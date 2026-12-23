@@ -53,7 +53,22 @@ cargo build --release
   the XDG desktop portal and the clipboard works on both Wayland and X11. To install for the
   current user (binary, `.desktop` entry, icon): `packaging/install-linux.sh`.
 - **macOS:** install the Xcode command line tools, then run `packaging/macos-bundle.sh` to build
-  `target/Paint.app`.
+  `target/Paint.app`, or `packaging/macos-dmg.sh` for a universal (Apple silicon + Intel)
+  `target/Paint-VERSION.dmg`. The DMG script also runs on Linux by cross-compiling; the header of the
+  script lists what that needs (a macOS SDK, Zig, `rcodesign`, `hfsprogs`, `libdmg-hfsplus`).
+
+### Installing the macOS DMG
+
+Open the DMG and drag **Paint** onto **Applications**. The app is ad-hoc signed but not notarized
+(that needs a paid Apple Developer ID), so the first time, macOS will say it can't check the app.
+To open it anyway, either:
+
+- right-click Paint in Applications and choose **Open**, then **Open** again (on macOS 15 and
+  later: try to open it once, then go to **System Settings > Privacy & Security** and click
+  **Open Anyway**), or
+- run `xattr -dr com.apple.quarantine /Applications/Paint.app` in Terminal.
+
+It needs macOS 11 or later.
 
 If there's no system C compiler (as on the machine this was developed on), you can use
 [Zig](https://ziglang.org) as the linker: point `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` at a
@@ -89,7 +104,7 @@ src/
   script.rs       scripted UI driver for tests
   ui/             toolbar, canvas, menus/status bar/layers panel, dialogs, theme, shortcuts
 re/               reverse-engineering notes and scripts (Ghidra, PE resources)
-packaging/        .desktop file, Linux install script, macOS bundle script
+packaging/        .desktop file, Linux install script, macOS bundle and DMG scripts
 ```
 
 ## Credits
