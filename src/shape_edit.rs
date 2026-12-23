@@ -6,7 +6,7 @@ use crate::color::Rgba;
 use crate::doc::Overlay;
 use crate::raster::{self, Rect};
 use crate::shapes::{self, ShapeKind};
-use tiny_skia::{LineCap, LineJoin, Path, PathBuilder};
+use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Stroke as SkStroke};
 
 #[derive(Clone, PartialEq)]
 pub struct ShapeParams {
@@ -47,11 +47,13 @@ impl PendingShape {
     }
 
     pub fn is_degenerate(&self) -> bool {
-        let (a, b) = (self.pts[0], self.pts[1]);
-        match self.kind {
-            ShapeKind::Polygon => self.pts.len() < 2,
-            _ => (a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() < 1.0,
+        // A polygon can be down to one point here: Esc (or clicking the first point) after
+        // the first segment pops the vertex that was being dragged.
+        if self.kind == ShapeKind::Polygon || self.pts.len() < 2 {
+            return self.pts.len() < 2;
         }
+        let (a, b) = (self.pts[0], self.pts[1]);
+        (a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() < 1.0
     }
 
     /// Whether the shape has an editable bounding box (vs. point handles).
@@ -104,7 +106,13 @@ impl PendingShape {
             x1 = x1.max(b.right());
             y1 = y1.max(b.bottom());
         }
-        let m = (self.params.size / 2.0).ceil() as i32 + 3;
+        // A mitred corner sticks out up to `miter_limit` half-widths, not just one.
+        let reach = if self.params.outline == Media::Solid && solid_join(self.kind) == LineJoin::Miter {
+            SkStroke::default().miter_limit
+        } else {
+            1.0
+        };
+        let m = (self.params.size / 2.0 * reach).ceil() as i32 + 3;
         Rect::from_points(x0.floor() as i32 - m, y0.floor() as i32 - m, x1.ceil() as i32 + m, y1.ceil() as i32 + m)
     }
 
@@ -150,11 +158,7 @@ impl PendingShape {
             if p.outline != Media::None {
                 let mut s = Stroke::new(p.outline.brush(), p.outline_color, p.size, 1.0, w, h);
                 if p.outline == Media::Solid {
-                    let join = if matches!(self.kind, ShapeKind::Rectangle | ShapeKind::Polygon | ShapeKind::Triangle | ShapeKind::RightTriangle | ShapeKind::Diamond | ShapeKind::Pentagon | ShapeKind::Hexagon | ShapeKind::Lightning) {
-                        LineJoin::Miter
-                    } else {
-                        LineJoin::Round
-                    };
+                    let join = solid_join(self.kind);
                     let cap = if self.kind == ShapeKind::Line || self.kind == ShapeKind::Curve { LineCap::Round } else { LineCap::Butt };
                     s.stroke_path(path, cap, join);
                 } else {
@@ -188,6 +192,21 @@ impl PendingShape {
             raster::draw_over(layer, &s.out, c.origin.0, c.origin.1, 1.0);
         }
         self.bounds()
+    }
+}
+
+/// Corner style of a solid outline: sharp for straight-edged shapes, round for curved ones.
+fn solid_join(kind: ShapeKind) -> LineJoin {
+    match kind {
+        ShapeKind::Rectangle
+        | ShapeKind::Polygon
+        | ShapeKind::Triangle
+        | ShapeKind::RightTriangle
+        | ShapeKind::Diamond
+        | ShapeKind::Pentagon
+        | ShapeKind::Hexagon
+        | ShapeKind::Lightning => LineJoin::Miter,
+        _ => LineJoin::Round,
     }
 }
 
