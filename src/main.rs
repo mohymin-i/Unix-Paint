@@ -15,6 +15,8 @@ mod settings;
 mod shape_edit;
 mod shapes;
 mod text;
+#[cfg(test)]
+mod tests;
 mod ui;
 
 use std::path::PathBuf;
