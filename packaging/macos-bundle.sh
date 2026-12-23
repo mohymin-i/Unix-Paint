@@ -7,12 +7,13 @@ APP=target/Paint.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/unix-paint "$APP/Contents/MacOS/unix-paint"
-./target/release/unix-paint --export-icon target/icon.png
 ICONSET=target/Paint.iconset
+rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
-for s in 16 32 128 256; do
-  sips -z $s $s target/icon.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
-  d=$((s * 2)); sips -z $d $d target/icon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+# Render every size directly rather than scaling one image, so none comes out blurry.
+for s in 16 32 128 256 512; do
+  ./target/release/unix-paint --export-icon "$ICONSET/icon_${s}x${s}.png" $s
+  ./target/release/unix-paint --export-icon "$ICONSET/icon_${s}x${s}@2x.png" $((s * 2))
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Paint.icns"
 VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
