@@ -321,18 +321,46 @@ impl Stroke {
     pub fn fill_path(&mut self, path: &Path) {
         let mut paint = self.cov_paint(1.0);
         paint.blend_mode = BlendMode::SourceOver;
-        self.cov.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
-        let b = path.bounds();
-        self.mark(Rect::new(b.left().floor() as i32, b.top().floor() as i32, b.width().ceil() as i32 + 2, b.height().ceil() as i32 + 2));
+        let r = rect_around(path.bounds(), 1.0);
+        self.draw_max(r, |p, t| p.fill_path(path, &paint, FillRule::Winding, t, None));
+        self.mark(r);
     }
 
     pub fn stroke_path(&mut self, path: &Path, cap: LineCap, join: LineJoin) {
         let paint = self.cov_paint(1.0);
         let st = SkStroke { width: self.size.max(1.0), line_cap: cap, line_join: join, ..Default::default() };
-        self.cov.stroke_path(path, &paint, &st, Transform::identity(), None);
-        let b = path.bounds();
-        let m = (self.size / 2.0).ceil() as i32 + 2;
-        self.mark(Rect::new(b.left() as i32 - m, b.top() as i32 - m, b.width() as i32 + 2 * m + 1, b.height() as i32 + 2 * m + 1));
+        // The stroked outline's own bounds, so mitred corners aren't left out.
+        let r = match path.stroke(&st, 1.0) {
+            Some(outline) => rect_around(outline.bounds(), 2.0),
+            None => rect_around(path.bounds(), st.width / 2.0 * st.miter_limit + 2.0),
+        };
+        self.draw_max(r, |p, t| p.stroke_path(path, &paint, &st, t, None));
+        self.mark(r);
+    }
+
+    /// Rasterise into a scratch pixmap covering `r`, then merge it into the coverage with a
+    /// per-pixel max. Drawing straight into the coverage would add up anti-aliased edges (and
+    /// oil bristles) wherever a stroke crosses itself, darkening them.
+    fn draw_max(&mut self, r: Rect, draw: impl FnOnce(&mut Pixmap, Transform)) {
+        let r = r.clamp_to(self.cov.width(), self.cov.height());
+        if r.is_empty() {
+            return;
+        }
+        let mut tmp = raster::new_pixmap(r.w as u32, r.h as u32);
+        draw(&mut tmp, Transform::from_translate(-r.x as f32, -r.y as f32));
+        let w = self.cov.width() as usize;
+        let src = tmp.pixels();
+        let dst = self.cov.pixels_mut();
+        for y in 0..r.h as usize {
+            let s = &src[y * r.w as usize..(y + 1) * r.w as usize];
+            let row = (r.y as usize + y) * w + r.x as usize;
+            // Coverage is premultiplied white, so the higher alpha is the whole max.
+            for (d, s) in dst[row..row + r.w as usize].iter_mut().zip(s) {
+                if s.alpha() > d.alpha() {
+                    *d = *s;
+                }
+            }
+        }
     }
 
     fn segment(&mut self, a: (f32, f32), b: (f32, f32)) {
@@ -415,7 +443,8 @@ impl Stroke {
         let path = pb.finish().unwrap();
         let paint = self.cov_paint(1.0);
         let st = SkStroke { width, line_cap: cap, line_join: LineJoin::Round, ..Default::default() };
-        self.cov.stroke_path(&path, &paint, &st, Transform::identity(), None);
+        let r = rect_around(path.bounds(), width / 2.0 + 2.0);
+        self.draw_max(r, |p, t| p.stroke_path(&path, &paint, &st, t, None));
     }
 
     /// Fill the convex hull of the nib at `a` and at `b`.
@@ -431,7 +460,8 @@ impl Stroke {
         pb.close();
         if let Some(path) = pb.finish() {
             let paint = self.cov_paint(1.0);
-            self.cov.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            let r = rect_around(path.bounds(), 1.0);
+            self.draw_max(r, |p, t| p.fill_path(&path, &paint, FillRule::Winding, t, None));
         }
     }
 
@@ -442,6 +472,7 @@ impl Stroke {
         let n = self.bristles.len();
         let w = self.size;
         let bw = (w / n as f32 * 1.6).max(1.0);
+        let mut bristles = Vec::with_capacity(n);
         for i in 0..n {
             let off = (i as f32 + 0.5) / n as f32 - 0.5;
             // Rounded nib: outer bristles are shorter / weaker.
@@ -453,11 +484,23 @@ impl Stroke {
             let mut pb = PathBuilder::new();
             pb.move_to(p0.0, p0.1);
             pb.line_to(p1.0 + if p0 == p1 { 0.01 } else { 0.0 }, p1.1);
-            let path = pb.finish().unwrap();
-            let paint = self.cov_paint(intensity);
-            let st = SkStroke { width: bw, line_cap: LineCap::Round, ..Default::default() };
-            self.cov.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            bristles.push((pb.finish().unwrap(), self.cov_paint(intensity)));
         }
+        // All bristles of one segment go down together (lightening each other), then join the
+        // stroke so far without piling up where it doubles back.
+        let st = SkStroke { width: bw, line_cap: LineCap::Round, ..Default::default() };
+        let pad = w / 2.0 + bw + 2.0;
+        let r = Rect::from_points(
+            (a.0.min(b.0) - pad).floor() as i32,
+            (a.1.min(b.1) - pad).floor() as i32,
+            (a.0.max(b.0) + pad).ceil() as i32,
+            (a.1.max(b.1) + pad).ceil() as i32,
+        );
+        self.draw_max(r, |p, t| {
+            for (path, paint) in &bristles {
+                p.stroke_path(path, paint, &st, t, None);
+            }
+        });
     }
 
     /// Recompute coloured output for pending dirty pixels. Returns the rect refreshed.
@@ -523,6 +566,16 @@ impl Stroke {
         }
         Some(r)
     }
+}
+
+/// Pixel rect enclosing `b` grown by `pad` on every side.
+fn rect_around(b: tiny_skia::Rect, pad: f32) -> Rect {
+    Rect::from_points(
+        (b.left() - pad).floor() as i32,
+        (b.top() - pad).floor() as i32,
+        (b.right() + pad).ceil() as i32,
+        (b.bottom() + pad).ceil() as i32,
+    )
 }
 
 #[inline]
